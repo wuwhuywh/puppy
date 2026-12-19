@@ -1,4 +1,4 @@
--- [完整版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右上缩小 + 白名单修复 + 自身HP + ESP血条
+-- [完整版] 死亡清理 + 自身HP + ESP血条 + 子弹追踪(远程/物理/静默锁/旋转准星指示) + 顶部拖动 + 右上缩小
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -13,7 +13,7 @@ local Config = {
     Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
     ESP = false, FOV = 150, BulletSpeed = 1000, Prediction = true,
     PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
-    ShowSelfHP = true
+    ShowSelfHP = true, MagicBullet = true, BulletTrack = true
 }
 
 -- ================= 队伍系统 Adapter =================
@@ -76,7 +76,7 @@ local function isTeammate(inst)
     return targetId ~= nil and targetId == myId
 end
 
--- ================= 存活判定（含自定义死亡状态） =================
+-- ================= 存活判定 =================
 local function isEntityAlive(model)
     if not model or not model.Parent then return false end
     local hum = model:FindFirstChildOfClass("Humanoid")
@@ -141,6 +141,8 @@ end
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+local trackedProjectiles = {}
+local silentLockUntil = 0
 
 -- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
@@ -167,6 +169,62 @@ FovStroke.Transparency = 0.5
 local function updateFovUI()
     FovCircle.Size = UDim2.fromOffset(Config.FOV * 2, Config.FOV * 2)
     FovCircle.Visible = Config.Enabled
+end
+
+-- ================= 子弹追踪旋转准星指示器 =================
+local TrackerCrosshair = Instance.new("Frame")
+TrackerCrosshair.Name = "TrackerCrosshair"
+TrackerCrosshair.AnchorPoint = Vector2.new(0.5, 0.5)
+TrackerCrosshair.Position = UDim2.new(0.5, 0, 0.5, 0)
+TrackerCrosshair.Size = UDim2.fromOffset(48, 48)
+TrackerCrosshair.BackgroundTransparency = 1
+TrackerCrosshair.Visible = false
+TrackerCrosshair.ZIndex = 30
+TrackerCrosshair.Parent = ScreenGui
+
+local TrackCircle = Instance.new("Frame")
+TrackCircle.Size = UDim2.fromScale(1, 1)
+TrackCircle.BackgroundTransparency = 1
+TrackCircle.Parent = TrackerCrosshair
+Instance.new("UICorner", TrackCircle).CornerRadius = UDim.new(1, 0)
+
+local TC_Stroke = Instance.new("UIStroke", TrackCircle)
+TC_Stroke.Color = Color3.fromRGB(0, 255, 255)
+TC_Stroke.Thickness = 2
+
+local trackLines = {}
+local function makeTrackLine(pos, size)
+    local l = Instance.new("Frame")
+    l.Position = pos
+    l.Size = size
+    l.BackgroundColor3 = Color3.fromRGB(0, 255, 255)
+    l.BorderSizePixel = 0
+    l.Parent = TrackerCrosshair
+    table.insert(trackLines, l)
+    return l
+end
+
+-- 四条往内直线
+makeTrackLine(UDim2.new(0.5, -1, 0, 2),   UDim2.new(0, 2, 0, 11))   -- 上
+makeTrackLine(UDim2.new(0.5, -1, 1, -13), UDim2.new(0, 2, 0, 11))   -- 下
+makeTrackLine(UDim2.new(0, 2, 0.5, -1),   UDim2.new(0, 11, 0, 2))   -- 左
+makeTrackLine(UDim2.new(1, -13, 0.5, -1), UDim2.new(0, 11, 0, 2))   -- 右
+
+local TrackCenterPin = Instance.new("Frame")
+TrackCenterPin.AnchorPoint = Vector2.new(0.5, 0.5)
+TrackCenterPin.Position = UDim2.new(0.5, 0, 0.5, 0)
+TrackCenterPin.Size = UDim2.fromOffset(4, 4)
+TrackCenterPin.BackgroundColor3 = Color3.fromRGB(0, 255, 255)
+TrackCenterPin.BorderSizePixel = 0
+TrackCenterPin.Parent = TrackerCrosshair
+Instance.new("UICorner", TrackCenterPin).CornerRadius = UDim.new(1, 0)
+
+local function setTrackerColor(color)
+    TC_Stroke.Color = color
+    TrackCenterPin.BackgroundColor3 = color
+    for _, l in ipairs(trackLines) do
+        l.BackgroundColor3 = color
+    end
 end
 
 local TargetFrame = Instance.new("Frame")
@@ -378,6 +436,11 @@ addConnection(UserInputService.InputBegan:Connect(function(input)
     if input.UserInputType ~= Enum.UserInputType.MouseButton1
        and input.UserInputType ~= Enum.UserInputType.Touch then return end
     local point = input.Position
+
+    if not isPointInGui(Panel, point) and not isPointInGui(BallBtn, point) then
+        silentLockUntil = os.clock() + 0.15
+    end
+
     if isPointInGui(Panel, point) or isPointInGui(BallBtn, point)
        or isPointInGui(TargetFrame, point) or isPointInGui(MinBtn, point) then
         if isPointInGui(NameBox, point) then return end
@@ -496,6 +559,8 @@ local function createToggle(labelText, initialValue, callback)
 end
 
 createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
+createToggle("子弹追踪(远程)", Config.MagicBullet, function(v) Config.MagicBullet = v end)
+createToggle("物理追踪(弹道)", Config.BulletTrack, function(v) Config.BulletTrack = v end)
 createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
 createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
 createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end)
@@ -805,6 +870,237 @@ task.spawn(function()
     end
 end)
 
+-- ================= 自瞄目标获取 =================
+local function getClosestToCrosshair()
+    local center = Camera.ViewportSize / 2
+    local closestPart, predictedPos = nil, nil
+    local shortestDist = Config.FOV
+
+    local function checkTarget(model, isWhite)
+        if isWhite or not model then return end
+        if not isEntityAlive(model) then return end
+        if Config.TeamCheck and isTeammate(model) then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local part = resolveAimPart(model)
+        local hrp = model:FindFirstChild("HumanoidRootPart")
+        if not (hum and hum.Health > 0 and part) then return end
+
+        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then return end
+        local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+        if dist >= shortestDist then return end
+
+        local visible = true
+        if Config.WallCheck then
+            local rp = RaycastParams.new()
+            rp.FilterDescendantsInstances = {LP.Character, model}
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.IgnoreWater = true
+            if workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, rp) then
+                visible = false
+            end
+        end
+        if not visible then return end
+
+        shortestDist = dist
+        closestPart = part
+        if Config.Prediction and hrp then
+            local travelTime = (part.Position - Camera.CFrame.Position).Magnitude / Config.BulletSpeed
+            predictedPos = part.Position + hrp.AssemblyLinearVelocity * travelTime * Config.PredictMultiplier
+        else
+            predictedPos = part.Position
+        end
+    end
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and p.Character then checkTarget(p.Character, isWhitelisted(p)) end
+    end
+    for _, npc in ipairs(NPCCache) do
+        if npc and npc.Parent then checkTarget(npc, isWhitelisted(npc)) end
+    end
+    return closestPart, predictedPos
+end
+
+local function getFallbackBulletTarget()
+    local center = Camera.ViewportSize / 2
+    local bestPart, bestPos, bestDist = nil, nil, Config.FOV
+    local function check(model, isWhite)
+        if isWhite or not model or not isEntityAlive(model) then return end
+        if Config.TeamCheck and isTeammate(model) then return end
+        local part = resolveAimPart(model)
+        if not part then return end
+        local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then return end
+        local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+        if d < bestDist then
+            bestDist = d
+            bestPart = part
+            bestPos = part.Position
+        end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and p.Character then check(p.Character, isWhitelisted(p)) end
+    end
+    for _, npc in ipairs(NPCCache) do
+        if npc and npc.Parent then check(npc, isWhitelisted(npc)) end
+    end
+    return bestPart, bestPos
+end
+
+-- ================= 子弹追踪：Remote Hook =================
+local SHOOT_KEYWORDS = {"shoot","fire","gun","bullet","ray","hit","attack","weapon","dmg","damage","shot","projectile","fps","aim","mouse","combat"}
+local BLOCK_KEYWORDS = {"chat","team","admin","command","inventory","shop","buy","sell","equip","reload","move","walk","jump","door","open","close","interact","pick","drop","friend","report","kick","ban","vote","emote","dance","anim","sound","music"}
+
+local function getRemoteNameLower(remote)
+    return string.lower((remote.Name or "") .. " " .. (remote.Parent and remote.Parent.Name or ""))
+end
+
+local function isShootRemote(remote)
+    local n = getRemoteNameLower(remote)
+    for _, b in ipairs(BLOCK_KEYWORDS) do
+        if n:find(b, 1, true) then return false end
+    end
+    for _, a in ipairs(SHOOT_KEYWORDS) do
+        if n:find(a, 1, true) then return true end
+    end
+    return false
+end
+
+local function looksLikeShotArgs(args)
+    local hits = 0
+    for i = 1, args.n do
+        local v = args[i]
+        local t = typeof(v)
+        if t == "Vector3" or t == "CFrame" then
+            hits += 1
+        elseif t == "Instance" and (v:IsA("BasePart") or v:IsA("Model") or v:IsA("Humanoid")) then
+            hits += 1
+        elseif t == "table" then
+            for _, val in pairs(v) do
+                local vt = typeof(val)
+                if vt == "Vector3" or vt == "CFrame" then hits += 1 end
+            end
+        end
+    end
+    return hits > 0
+end
+
+local function rewriteRemoteArgs(remote, ...)
+    local nLower = getRemoteNameLower(remote)
+    for _, b in ipairs(BLOCK_KEYWORDS) do
+        if nLower:find(b, 1, true) then return nil end
+    end
+
+    local args = table.pack(...)
+    if not isShootRemote(remote) and not looksLikeShotArgs(args) then return nil end
+
+    local targetPart, targetPos = getClosestToCrosshair()
+    if not (targetPart and targetPos) then
+        targetPart, targetPos = getFallbackBulletTarget()
+    end
+    if not (targetPart and targetPos) then return nil end
+
+    local origin = Camera.CFrame.Position
+    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if hrp then origin = hrp.Position end
+
+    local modified = false
+    local vecSeen = 0
+
+    for i = 1, args.n do
+        local v = args[i]
+        local vt = typeof(v)
+        if vt == "Vector3" then
+            vecSeen += 1
+            if vecSeen == 1 and (v - origin).Magnitude < 15 then
+                origin = v
+            else
+                local delta = targetPos - origin
+                if v.Magnitude < 2.5 then
+                    local dir = delta.Magnitude > 0.01 and delta.Unit or Camera.CFrame.LookVector
+                    args[i] = dir * 1000
+                else
+                    args[i] = targetPos
+                end
+                modified = true
+            end
+        elseif vt == "CFrame" then
+            args[i] = CFrame.lookAt(v.Position, targetPos)
+            modified = true
+        elseif vt == "Instance" then
+            if v:IsA("BasePart") or v:IsA("Model") or v:IsA("Humanoid") then
+                local m = v:IsA("Model") and v or v:FindFirstAncestorOfClass("Model")
+                if not m or Players:GetPlayerFromCharacter(m) ~= LP then
+                    if v:IsA("Humanoid") then
+                        local th = targetPart.Parent and targetPart.Parent:FindFirstChildOfClass("Humanoid")
+                        args[i] = th or targetPart
+                    elseif v:IsA("Model") then
+                        args[i] = targetPart.Parent or targetPart
+                    else
+                        args[i] = targetPart
+                    end
+                    modified = true
+                end
+            end
+        elseif vt == "table" then
+            local copied = false
+            for k, val in pairs(v) do
+                local valT = typeof(val)
+                if valT == "Vector3" then
+                    if not copied then args[i] = table.clone(v); copied = true end
+                    args[i][k] = targetPos
+                    modified = true
+                elseif valT == "CFrame" then
+                    if not copied then args[i] = table.clone(v); copied = true end
+                    args[i][k] = CFrame.lookAt(val.Position, targetPos)
+                    modified = true
+                end
+            end
+        end
+    end
+
+    if modified then return args end
+    return nil
+end
+
+local originalNamecall = nil
+local hookInstalled = false
+
+local function installBulletHook()
+    if hookInstalled then return end
+    if not hookmetamethod or not getnamecallmethod then return end
+    hookInstalled = true
+    local ok, err = pcall(function()
+        originalNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+            local method = getnamecallmethod()
+            if not isUnloaded and Config.MagicBullet and (method == "FireServer" or method == "InvokeServer") then
+                local ok2, res = pcall(rewriteRemoteArgs, self, ...)
+                if ok2 and res then
+                    return originalNamecall(self, table.unpack(res, 1, res.n))
+                end
+            end
+            return originalNamecall(self, ...)
+        end)
+    end)
+    if not ok then
+        hookInstalled = false
+        warn("[AimAssist] 子弹追踪 Hook 失败:", err)
+    end
+end
+
+-- ================= 物理子弹追踪 =================
+workspace.DescendantAdded:Connect(function(desc)
+    if isUnloaded or not Config.BulletTrack then return end
+    if desc:IsA("BasePart") then
+        local n = string.lower(desc.Name)
+        if n:find("bullet") or n:find("proj") or n:find("shot") or n:find("pellet") or desc.Transparency > 0.5 then
+            if desc.Size.Magnitude < 8 and not Players:GetPlayerFromCharacter(desc.Parent) then
+                table.insert(trackedProjectiles, {part = desc, t = os.clock()})
+            end
+        end
+    end
+end)
+
 -- ================= 卸载 & ESP 清理 =================
 local function cleanupESPHealth()
     for _, d in ipairs(workspace:GetDescendants()) do
@@ -843,6 +1139,17 @@ local function UnloadAim()
     isUnloaded = true
     Config.Enabled = false
     Config.ESP = false
+    Config.MagicBullet = false
+    Config.BulletTrack = false
+
+    if hookInstalled and originalNamecall and hookmetamethod then
+        pcall(function() hookmetamethod(game, "__namecall", originalNamecall) end)
+        hookInstalled = false
+        originalNamecall = nil
+    end
+
+    trackedProjectiles = {}
+
     for model in pairs(activeHighlights) do removeESP(model) end
     activeHighlights = {}
     cleanupESPHealth()
@@ -856,7 +1163,7 @@ end
 registerButton(UnloadBtn, UnloadAim)
 getgenv().UnloadAim = UnloadAim
 
--- ================= NPC 扫描（存活 + 去嵌套） =================
+-- ================= NPC 扫描 =================
 task.spawn(function()
     while not isUnloaded do
         local newCache = {}
@@ -883,7 +1190,7 @@ task.spawn(function()
     end
 end)
 
--- ================= ESP（含头顶血量条 + 死亡清理） =================
+-- ================= ESP =================
 local function applyESPHealth(model, isWhite)
     if not isEntityAlive(model) then return end
     local head = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
@@ -1010,7 +1317,6 @@ task.spawn(function()
                     applyESP(npc, isWhitelisted(npc))
                 end
             end
-            -- 清理已死/失效的残留高亮与血条
             for model in pairs(activeHighlights) do
                 if not seen[model] or not isEntityAlive(model) then
                     removeESP(model)
@@ -1031,70 +1337,87 @@ task.spawn(function()
     end
 end)
 
--- ================= 自瞄 =================
-local function getClosestToCrosshair()
-    local center = Camera.ViewportSize / 2
-    local closestPart, predictedPos = nil, nil
-    local shortestDist = Config.FOV
-
-    local function checkTarget(model, isWhite)
-        if isWhite or not model then return end
-        if not isEntityAlive(model) then return end
-        if Config.TeamCheck and isTeammate(model) then return end
-        local hum = model:FindFirstChildOfClass("Humanoid")
-        local part = resolveAimPart(model)
-        local hrp = model:FindFirstChild("HumanoidRootPart")
-        if not (hum and hum.Health > 0 and part) then return end
-
-        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
-        if not onScreen then return end
-        local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-        if dist >= shortestDist then return end
-
-        local visible = true
-        if Config.WallCheck then
-            local rp = RaycastParams.new()
-            rp.FilterDescendantsInstances = {LP.Character, model}
-            rp.FilterType = Enum.RaycastFilterType.Exclude
-            rp.IgnoreWater = true
-            if workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, rp) then
-                visible = false
-            end
-        end
-        if not visible then return end
-
-        shortestDist = dist
-        closestPart = part
-        if Config.Prediction and hrp then
-            local travelTime = (part.Position - Camera.CFrame.Position).Magnitude / Config.BulletSpeed
-            predictedPos = part.Position + hrp.AssemblyLinearVelocity * travelTime * Config.PredictMultiplier
-        else
-            predictedPos = part.Position
-        end
-    end
-
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LP and p.Character then checkTarget(p.Character, isWhitelisted(p)) end
-    end
-    for _, npc in ipairs(NPCCache) do
-        if npc and npc.Parent then checkTarget(npc, isWhitelisted(npc)) end
-    end
-    return closestPart, predictedPos
-end
-
+-- ================= 主循环：自瞄 + 静默锁 + 物理子弹追踪 + 旋转准星 =================
 addConnection(RunService.RenderStepped:Connect(function()
-    if isUnloaded or not Config.Enabled then return end
+    if isUnloaded then return end
+
     local target, aimPos = getClosestToCrosshair()
     local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-    if not (target and aimPos and hrp) then return end
-    Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, aimPos)
-    if Config.BodyLock then
-        local cur = hrp.Position
-        hrp.CFrame = CFrame.lookAt(cur, Vector3.new(aimPos.X, cur.Y, aimPos.Z))
+
+    -- 1. 自瞄 / 开火静默锁
+    if target and aimPos and hrp then
+        if Config.Enabled then
+            Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, aimPos)
+            if Config.BodyLock then
+                local cur = hrp.Position
+                hrp.CFrame = CFrame.lookAt(cur, Vector3.new(aimPos.X, cur.Y, aimPos.Z))
+            end
+        elseif Config.MagicBullet and os.clock() < silentLockUntil then
+            Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, aimPos)
+        end
+    end
+
+    -- 2. 追踪准星指示器（圆圈 + 四条向内直线，旋转，追踪时跑到目标头上）
+    if Config.MagicBullet or Config.BulletTrack then
+        TrackerCrosshair.Visible = true
+        TrackerCrosshair.Rotation = (os.clock() * 180) % 360
+
+        local bPart, bPos = target, aimPos
+        if not (bPart and bPos) then
+            bPart, bPos = getFallbackBulletTarget()
+        end
+
+        if bPart and bPos then
+            local sp, onScreen = Camera:WorldToViewportPoint(bPos)
+            if onScreen then
+                TrackerCrosshair.Position = UDim2.fromOffset(sp.X, sp.Y - 10)
+                setTrackerColor(Color3.fromRGB(255, 80, 80))
+            else
+                TrackerCrosshair.Position = UDim2.new(0.5, 0, 0.5, 0)
+                setTrackerColor(Color3.fromRGB(0, 255, 255))
+            end
+        else
+            TrackerCrosshair.Position = UDim2.new(0.5, 0, 0.5, 0)
+            setTrackerColor(Color3.fromRGB(0, 255, 255))
+        end
+    else
+        TrackerCrosshair.Visible = false
+    end
+
+    -- 3. 物理弹道追踪
+    if Config.BulletTrack then
+        local trackTargetPart, trackPos = target, aimPos
+        if not (trackTargetPart and trackPos) then
+            trackTargetPart, trackPos = getFallbackBulletTarget()
+        end
+        if trackTargetPart and trackPos then
+            local now = os.clock()
+            local i = #trackedProjectiles
+            while i >= 1 do
+                local entry = trackedProjectiles[i]
+                local part = entry.part
+                if not part or not part.Parent or now - entry.t > 5 then
+                    table.remove(trackedProjectiles, i)
+                else
+                    local pos = part.Position
+                    local delta = trackPos - pos
+                    if delta.Magnitude > 0.5 then
+                        local dir = delta.Unit
+                        local speed = part.AssemblyLinearVelocity.Magnitude
+                        if speed < 300 then speed = 800 end
+                        part.CFrame = CFrame.lookAt(pos, trackPos)
+                        part.AssemblyLinearVelocity = dir * speed
+                    end
+                end
+                i -= 1
+            end
+        end
     end
 end))
 
 -- ================= 启动 =================
+installBulletHook()
+
 task.defer(function()
     task.wait(2)
     local id = getTeamId(LP)
@@ -1109,4 +1432,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[死亡清理版] 已注入。")
+print("[追踪旋转准星版] 已注入。")
