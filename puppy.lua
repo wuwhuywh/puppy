@@ -1,4 +1,4 @@
--- [完整版] 手机适配 + 头/胸自瞄切换 + FOV 90 + 秒换弹/无限子弹 + 死亡清理 + ESP血条
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条 + 部位切换
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -10,23 +10,11 @@ local Camera = workspace.CurrentCamera
 local LP = Players.LocalPlayer
 
 local Config = {
-    Enabled = true,
-    AimPart = "Head",        -- "Head" 或 "Chest"
-    BodyLock = true,
-    WallCheck = true,
-    ESP = false,
-    FOV = 90,                -- 已改为 90
-    BulletSpeed = 1000,
-    Prediction = true,
-    PredictMultiplier = 0.4,
-    ShowTargetUI = true,
-    TeamCheck = true,
+    Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
+    ESP = false, FOV = 90, BulletSpeed = 1000, Prediction = true,
+    PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
     ShowSelfHP = true,
-    InfAmmo = true           -- 秒换弹 + 无限子弹
 }
-
--- 前向声明（避免 InputBegan 闭包读到全局 nil）
-local NameBox
 
 -- ================= 队伍系统 Adapter =================
 local function asPlayer(inst)
@@ -152,11 +140,7 @@ end
 
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
-local isUnloaded = false
-local activeHighlights = {}
-local activeBillboards = {}
-local ButtonRegistry = {}
-local NPCCache = {}
+local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
 
 -- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
@@ -285,7 +269,7 @@ end)
 
 local Panel = Instance.new("Frame")
 Panel.Size = UDim2.new(0, 240, 0, 320)
-Panel.Position = UDim2.new(1, -260, 0.2, 0)
+Panel.Position = UDim2.new(1, -250, 0.15, 0)
 Panel.BackgroundTransparency = 1
 Panel.ClipsDescendants = false
 Panel.Parent = ScreenGui
@@ -327,11 +311,10 @@ MainScroll.Size = UDim2.new(1, 0, 1, 0)
 MainScroll.Position = UDim2.new(0, 0, 0, 0)
 MainScroll.BackgroundTransparency = 1
 MainScroll.BorderSizePixel = 0
-MainScroll.ScrollBarThickness = 4
+MainScroll.ScrollBarThickness = 3
 MainScroll.ScrollBarImageColor3 = Color3.fromRGB(100, 100, 100)
 MainScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
 MainScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-MainScroll.ScrollingEnabled = true
 MainScroll.ZIndex = 2
 MainScroll.Parent = Panel
 
@@ -345,8 +328,9 @@ local UIListLayout = Instance.new("UIListLayout", MainScroll)
 UIListLayout.Padding = UDim.new(0, 8)
 UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 
+-- 缩小开关：Panel 右侧外侧 4px，顶部与 Panel 顶部齐平，跟随 Panel 拖动
 local MinBtn = Instance.new("TextButton", Panel)
-MinBtn.Size = UDim2.new(0, 32, 0, 32)
+MinBtn.Size = UDim2.new(0, 30, 0, 30)
 MinBtn.AnchorPoint = Vector2.new(0, 0)
 MinBtn.Position = UDim2.new(1, 4, 0, 0)
 MinBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
@@ -375,6 +359,8 @@ BallBtn.ZIndex = 10
 BallBtn.Parent = ScreenGui
 Instance.new("UICorner", BallBtn).CornerRadius = UDim.new(1, 0)
 
+local NameBox
+
 -- ================= 拖拽 & 点击 =================
 local dragging, dragStart, startPos, dragDistance = false, nil, nil, 0
 local currentTouchedBtn, draggingGui = nil, nil
@@ -395,31 +381,33 @@ addConnection(UserInputService.InputBegan:Connect(function(input)
     if input.UserInputType ~= Enum.UserInputType.MouseButton1
        and input.UserInputType ~= Enum.UserInputType.Touch then return end
     local point = input.Position
-    if isPointInGui(Panel, point) or isPointInGui(BallBtn, point)
-       or isPointInGui(TargetFrame, point) or isPointInGui(MinBtn, point) then
-        if isPointInGui(NameBox, point) then return end
-        dragging = true
-        dragStart = point
-        dragDistance = 0
-        currentTouchedBtn = nil
-        if isPointInGui(MinBtn, point) then
-            draggingGui = nil
-        elseif isPointInGui(DragBar, point) then
-            draggingGui = Panel
-        elseif isPointInGui(BallBtn, point) then
-            draggingGui = BallBtn
-        elseif isPointInGui(TargetFrame, point) then
-            draggingGui = TargetFrame
-        else
-            draggingGui = nil
-        end
-        if draggingGui then startPos = draggingGui.Position end
-        for _, data in ipairs(ButtonRegistry) do
-            if isPointInGui(data.btn, point) then
-                currentTouchedBtn = data
-                break
+
+    if NameBox and isPointInGui(NameBox, point) then return end
+
+    for _, data in ipairs(ButtonRegistry) do
+        if isPointInGui(data.btn, point) then
+            currentTouchedBtn = data
+            dragging = true
+            dragStart = point
+            dragDistance = 0
+            if data.btn == BallBtn then
+                draggingGui = BallBtn
+                startPos = BallBtn.Position
+            else
+                draggingGui = nil
             end
+            return
         end
+    end
+
+    if isPointInGui(DragBar, point) then
+        dragging = true; dragStart = point; dragDistance = 0
+        draggingGui = Panel; currentTouchedBtn = nil
+        startPos = Panel.Position
+    elseif isPointInGui(TargetFrame, point) then
+        dragging = true; dragStart = point; dragDistance = 0
+        draggingGui = TargetFrame; currentTouchedBtn = nil
+        startPos = TargetFrame.Position
     end
 end))
 
@@ -440,7 +428,7 @@ addConnection(UserInputService.InputEnded:Connect(function(input)
        and input.UserInputType ~= Enum.UserInputType.Touch then return end
     if dragging then
         dragging = false
-        if dragDistance < 12 and currentTouchedBtn then
+        if dragDistance < 10 and currentTouchedBtn then
             currentTouchedBtn.callback()
         end
         currentTouchedBtn = nil
@@ -471,7 +459,7 @@ local function getNewOrder() currentLayoutOrder += 1 return currentLayoutOrder e
 
 local function createToggle(labelText, initialValue, callback)
     local container = Instance.new("Frame")
-    container.Size = UDim2.new(1, 0, 0, 32)
+    container.Size = UDim2.new(1, 0, 0, 30)
     container.BackgroundTransparency = 1
     container.LayoutOrder = getNewOrder()
     container.Parent = MainScroll
@@ -525,50 +513,39 @@ createToggle("显示自身血量", Config.ShowSelfHP, function(v)
     Config.ShowSelfHP = v
     SelfHPFrame.Visible = v
 end)
-createToggle("秒换弹/无限弹", Config.InfAmmo, function(v) Config.InfAmmo = v end)
 
--- ================= 自瞄部位切换（头 / 胸） =================
 local AimPartBtn = Instance.new("TextButton")
-AimPartBtn.Size = UDim2.new(1, 0, 0, 34)
-AimPartBtn.BackgroundColor3 = Color3.fromRGB(0, 130, 220)
-AimPartBtn.Text = "瞄准部位: 头 (点击切胸)"
+AimPartBtn.Size = UDim2.new(1, 0, 0, 30)
+AimPartBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+AimPartBtn.Text = "瞄准部位: 头"
 AimPartBtn.TextColor3 = Color3.new(1, 1, 1)
-AimPartBtn.TextSize = 13
+AimPartBtn.TextSize = 14
 AimPartBtn.Font = Enum.Font.GothamBold
-AimPartBtn.AutoButtonColor = false
 AimPartBtn.LayoutOrder = getNewOrder()
-AimPartBtn.ZIndex = 2
 AimPartBtn.Parent = MainScroll
 Instance.new("UICorner", AimPartBtn).CornerRadius = UDim.new(0, 6)
-
 registerButton(AimPartBtn, function()
-    if Config.AimPart == "Head" then
-        Config.AimPart = "Chest"
-        AimPartBtn.Text = "瞄准部位: 胸 (点击切头)"
-        AimPartBtn.BackgroundColor3 = Color3.fromRGB(220, 120, 0)
-    else
-        Config.AimPart = "Head"
-        AimPartBtn.Text = "瞄准部位: 头 (点击切胸)"
-        AimPartBtn.BackgroundColor3 = Color3.fromRGB(0, 130, 220)
-    end
+    Config.AimPart = (Config.AimPart == "Head") and "Chest" or "Head"
+    AimPartBtn.Text = "瞄准部位: " .. (Config.AimPart == "Head" and "头" or "胸")
 end)
 
--- ================= 头/胸 Part 解析 =================
+-- ================= R6/R15 Part 解析 =================
 local function resolveAimPart(model)
     if not model then return nil end
     if Config.AimPart == "Chest" then
         return model:FindFirstChild("UpperTorso")
             or model:FindFirstChild("Torso")
-            or model:FindFirstChild("LowerTorso")
             or model:FindFirstChild("HumanoidRootPart")
             or model:FindFirstChild("Head")
     else
         return model:FindFirstChild("Head")
+            or model:FindFirstChild("UpperTorso")
+            or model:FindFirstChild("Torso")
             or model:FindFirstChild("HumanoidRootPart")
     end
 end
 
--- ================= 面板其余控件 =================
+-- ================= FOV 控件 =================
 local FovContainer = Instance.new("Frame")
 FovContainer.Size = UDim2.new(1, 0, 0, 30)
 FovContainer.BackgroundTransparency = 1
@@ -605,16 +582,17 @@ PlusBtn.Font = Enum.Font.GothamBold
 Instance.new("UICorner", PlusBtn).CornerRadius = UDim.new(0, 6)
 
 registerButton(MinusBtn, function()
-    Config.FOV = math.max(20, Config.FOV - 10)
+    Config.FOV = math.max(20, Config.FOV - 20)
     FovLabel.Text = "FOV: " .. Config.FOV
     updateFovUI()
 end)
 registerButton(PlusBtn, function()
-    Config.FOV = math.min(500, Config.FOV + 10)
+    Config.FOV = math.min(500, Config.FOV + 20)
     FovLabel.Text = "FOV: " .. Config.FOV
     updateFovUI()
 end)
 
+-- ================= 白名单输入 =================
 local NameInputContainer = Instance.new("Frame")
 NameInputContainer.Size = UDim2.new(1, 0, 0, 30)
 NameInputContainer.BackgroundTransparency = 1
@@ -643,7 +621,7 @@ AddBtn.Font = Enum.Font.GothamBold
 Instance.new("UICorner", AddBtn).CornerRadius = UDim.new(0, 6)
 
 local AimButtonsContainer = Instance.new("Frame")
-AimButtonsContainer.Size = UDim2.new(1, 0, 0, 34)
+AimButtonsContainer.Size = UDim2.new(1, 0, 0, 32)
 AimButtonsContainer.BackgroundTransparency = 1
 AimButtonsContainer.LayoutOrder = getNewOrder()
 AimButtonsContainer.Parent = MainScroll
@@ -859,16 +837,26 @@ task.spawn(function()
 end)
 
 -- ================= 卸载 & ESP 清理 =================
-local function cleanupAllESP()
-    for model in pairs(activeHighlights) do
-        if activeHighlights[model] and activeHighlights[model].Parent then
-            activeHighlights[model]:Destroy()
+local function cleanupESPHealth()
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
+            d:Destroy()
         end
+    end
+end
+
+local function removeESP(model)
+    if not model then return end
+    if activeHighlights[model] then
+        if activeHighlights[model].Parent then activeHighlights[model]:Destroy() end
         activeHighlights[model] = nil
     end
-    for model, bb in pairs(activeBillboards) do
-        if bb and bb.Parent then bb:Destroy() end
-        activeBillboards[model] = nil
+    local hl = model:FindFirstChild("BrutalESP")
+    if hl then hl:Destroy() end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
+            d:Destroy()
+        end
     end
 end
 
@@ -886,7 +874,10 @@ local function UnloadAim()
     isUnloaded = true
     Config.Enabled = false
     Config.ESP = false
-    cleanupAllESP()
+    pcall(function() RunService:UnbindFromRenderStep("AimAssistAim") end)
+    for model in pairs(activeHighlights) do removeESP(model) end
+    activeHighlights = {}
+    cleanupESPHealth()
     for _, conn in pairs(Connections) do pcall(function() conn:Disconnect() end) end
     Connections = {}
     for k in pairs(Whitelist) do Whitelist[k] = nil end
@@ -897,7 +888,7 @@ end
 registerButton(UnloadBtn, UnloadAim)
 getgenv().UnloadAim = UnloadAim
 
--- ================= NPC 扫描（存活 + 去嵌套） =================
+-- ================= NPC 扫描 =================
 task.spawn(function()
     while not isUnloaded do
         local newCache = {}
@@ -920,22 +911,19 @@ task.spawn(function()
             end
         end
         NPCCache = newCache
-        task.wait(0.6)
+        task.wait(0.5)
     end
 end)
 
--- ================= ESP（含头顶血条） =================
+-- ================= ESP =================
 local function applyESPHealth(model, isWhite)
     if not isEntityAlive(model) then return end
     local head = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
     local hum = model:FindFirstChildOfClass("Humanoid")
     if not (head and hum) then return end
 
-    local billboard = activeBillboards[model]
-    if not billboard or not billboard.Parent then
-        billboard = head:FindFirstChild("BrutalESPHealth")
-    end
-    if not billboard or not billboard.Parent then
+    local billboard = head:FindFirstChild("BrutalESPHealth")
+    if not billboard then
         billboard = Instance.new("BillboardGui")
         billboard.Name = "BrutalESPHealth"
         billboard.Size = UDim2.new(0, 80, 0, 14)
@@ -976,7 +964,6 @@ local function applyESPHealth(model, isWhite)
         text.TextSize = 11
         text.Parent = billboard
     end
-    activeBillboards[model] = billboard
 
     local bg = billboard:FindFirstChild("Bg")
     local fill = bg and bg:FindFirstChild("Fill")
@@ -1002,27 +989,12 @@ local function applyESPHealth(model, isWhite)
     text.Text = string.format("%d/%d", math.floor(hp), math.floor(maxHP))
 end
 
-local function removeESP(model)
-    if not model then return end
-    if activeHighlights[model] then
-        if activeHighlights[model].Parent then activeHighlights[model]:Destroy() end
-        activeHighlights[model] = nil
-    end
-    local hl = model:FindFirstChild("BrutalESP")
-    if hl then hl:Destroy() end
-    if activeBillboards[model] then
-        if activeBillboards[model].Parent then activeBillboards[model]:Destroy() end
-        activeBillboards[model] = nil
-    end
-    for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-            d:Destroy()
-        end
-    end
-end
-
 local function applyESP(model, isWhite)
-    if not model or not model.Parent or not isEntityAlive(model) then
+    if not model or not model.Parent then
+        removeESP(model)
+        return
+    end
+    if not isEntityAlive(model) then
         removeESP(model)
         return
     end
@@ -1071,139 +1043,23 @@ task.spawn(function()
                 end
             end
             for model in pairs(activeHighlights) do
-                if not seen[model] or not isEntityAlive(model) then removeESP(model) end
+                if not seen[model] or not isEntityAlive(model) then
+                    removeESP(model)
+                end
             end
-            for model in pairs(activeBillboards) do
-                if not seen[model] or not isEntityAlive(model) then removeESP(model) end
+            for _, d in ipairs(workspace:GetDescendants()) do
+                if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
+                    local m = d:FindFirstAncestorOfClass("Model")
+                    if not m or not seen[m] or not isEntityAlive(m) then
+                        d:Destroy()
+                    end
+                end
             end
         else
-            cleanupAllESP()
+            for model in pairs(activeHighlights) do removeESP(model) end
+            cleanupESPHealth()
         end
     end
-end)
-
--- ================= 秒换弹 + 无限子弹（手机客户端） =================
-local function isAmmoKey(k)
-    k = k:lower()
-    return (k:find("ammo") or k:find("clip") or k:find("mag") or k:find("bullet") or k:find("reserve"))
-       and not k:find("color") and not k:find("icon") and not k:find("sound")
-end
-
-local function isReloadKey(k)
-    k = k:lower()
-    return k:find("reload") or k:find("cooldown") or k:find("firerate")
-        or k:find("debounce") or k:find("shootdelay") or k:find("firedelay")
-        or k:find("nextfire") or k:find("timer")
-end
-
-local function patchGCTables()
-    local ok, gc = pcall(function() return getgc(true) end)
-    if not ok or type(gc) ~= "table" then return end
-    for _, tbl in ipairs(gc) do
-        if type(tbl) == "table" then
-            for k, v in pairs(tbl) do
-                if type(k) == "string" and type(v) == "number" then
-                    if isAmmoKey(k) then
-                        pcall(function() tbl[k] = 9999 end)
-                    elseif isReloadKey(k) then
-                        pcall(function() tbl[k] = 0 end)
-                    end
-                end
-            end
-        end
-    end
-end
-
-local function patchTool(tool)
-    if not tool or not tool.Parent then return end
-    -- 属性
-    for _, k in ipairs({"Ammo","Clip","Mag","Bullet","CurrentAmmo","AmmoCount","ReserveAmmo"}) do
-        local v = tool:GetAttribute(k)
-        if type(v) == "number" then pcall(function() tool:SetAttribute(k, 9999) end) end
-    end
-    for _, k in ipairs({"Reloading","IsReloading","Reload","Cooldown","Debounce"}) do
-        local v = tool:GetAttribute(k)
-        if type(v) == "boolean" then pcall(function() tool:SetAttribute(k, false) end)
-        elseif type(v) == "number" then pcall(function() tool:SetAttribute(k, 0) end) end
-    end
-    -- 后代 ValueBase
-    for _, d in ipairs(tool:GetDescendants()) do
-        if d:IsA("IntValue") or d:IsA("NumberValue") then
-            if isAmmoKey(d.Name) then d.Value = 9999
-            elseif isReloadKey(d.Name) then d.Value = 0 end
-        elseif d:IsA("BoolValue") then
-            if d.Name:lower():find("reload") then d.Value = false end
-        elseif d:IsA("StringValue") then
-            if isAmmoKey(d.Name) then d.Value = "9999" end
-        end
-    end
-    -- 加速/终止换弹动画
-    local char = LP.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    local animator = hum and hum:FindFirstChildOfClass("Animator")
-    if animator then
-        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
-            local name = track.Animation and track.Animation.Name or ""
-            if name:lower():find("reload") or name:lower():find("equip") or name:lower():find("draw") then
-                pcall(function()
-                    track:AdjustSpeed(100)
-                end)
-            end
-        end
-    end
-end
-
-task.spawn(function()
-    local gcTick = 0
-    while not isUnloaded do
-        task.wait(0.15)
-        if Config.InfAmmo then
-            local containers = {}
-            if LP.Character then table.insert(containers, LP.Character) end
-            local bp = LP:FindFirstChildOfClass("Backpack")
-            if bp then table.insert(containers, bp) end
-            for _, c in ipairs(containers) do
-                for _, child in ipairs(c:GetChildren()) do
-                    if child:IsA("Tool") then
-                        patchTool(child)
-                    end
-                end
-            end
-            gcTick += 1
-            if gcTick >= 6 then
-                gcTick = 0
-                pcall(patchGCTables)
-            end
-        end
-    end
-end)
-
--- 换弹/切枪动画监听（开启无限弹时直接截断）
-task.spawn(function()
-    task.wait(1)
-    if not LP.Character then return end
-    local function hookChar(char)
-        local hum = char:WaitForChild("Humanoid", 5)
-        local anim = hum and hum:WaitForChild("Animator", 5)
-        if not anim then return end
-        addConnection(anim.AnimationPlayed:Connect(function(track)
-            if not Config.InfAmmo then return end
-            local ok, name = pcall(function() return track.Animation and track.Animation.Name or "" end)
-            if ok and type(name) == "string" then
-                local ln = name:lower()
-                if ln:find("reload") or ln:find("equip") or ln:find("draw") then
-                    pcall(function()
-                        track:AdjustSpeed(100)
-                        task.delay(0.05, function()
-                            pcall(function() track:Stop(0) end)
-                        end)
-                    end)
-                end
-            end
-        end))
-    end
-    hookChar(LP.Character)
-    addConnection(LP.CharacterAdded:Connect(hookChar))
 end)
 
 -- ================= 自瞄 =================
@@ -1257,7 +1113,7 @@ local function getClosestToCrosshair()
     return closestPart, predictedPos
 end
 
-addConnection(RunService.RenderStepped:Connect(function()
+RunService:BindToRenderStep("AimAssistAim", Enum.RenderPriority.Camera.Value + 2, function()
     if isUnloaded or not Config.Enabled then return end
     local target, aimPos = getClosestToCrosshair()
     local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
@@ -1267,7 +1123,7 @@ addConnection(RunService.RenderStepped:Connect(function()
         local cur = hrp.Position
         hrp.CFrame = CFrame.lookAt(cur, Vector3.new(aimPos.X, cur.Y, aimPos.Z))
     end
-end))
+end)
 
 -- ================= 启动 =================
 task.defer(function()
@@ -1284,4 +1140,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[手机适配/头胸切换/FOV90/秒换弹无限弹] 已注入。")
+print("[移动端适配版·右侧顶部缩小开关] 已注入。")
