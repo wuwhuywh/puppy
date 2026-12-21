@@ -1,4 +1,4 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条 + 部位切换
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -14,6 +14,7 @@ local Config = {
     ESP = false, FOV = 90, BulletSpeed = 1000, Prediction = true,
     PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
     ShowSelfHP = true,
+    ShowESPHealth = true,
 }
 
 -- ================= 队伍系统 Adapter =================
@@ -457,12 +458,12 @@ end)
 local currentLayoutOrder = 1
 local function getNewOrder() currentLayoutOrder += 1 return currentLayoutOrder end
 
-local function createToggle(labelText, initialValue, callback)
+local function createToggle(labelText, initialValue, callback, parentOverride)
     local container = Instance.new("Frame")
     container.Size = UDim2.new(1, 0, 0, 30)
     container.BackgroundTransparency = 1
     container.LayoutOrder = getNewOrder()
-    container.Parent = MainScroll
+    container.Parent = parentOverride or MainScroll
 
     local lbl = Instance.new("TextLabel", container)
     lbl.Size = UDim2.new(0, 150, 1, 0)
@@ -500,10 +501,51 @@ local function createToggle(labelText, initialValue, callback)
     end)
 end
 
+-- ================= 透视类折叠组 =================
+local ESPGroupHeader = Instance.new("TextButton")
+ESPGroupHeader.Size = UDim2.new(1, 0, 0, 28)
+ESPGroupHeader.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+ESPGroupHeader.Text = "▼  透视类"
+ESPGroupHeader.TextColor3 = Color3.fromRGB(230, 230, 230)
+ESPGroupHeader.TextSize = 13
+ESPGroupHeader.Font = Enum.Font.GothamBold
+ESPGroupHeader.TextXAlignment = Enum.TextXAlignment.Left
+ESPGroupHeader.AutoButtonColor = false
+ESPGroupHeader.LayoutOrder = getNewOrder()
+ESPGroupHeader.Parent = MainScroll
+Instance.new("UICorner", ESPGroupHeader).CornerRadius = UDim.new(0, 6)
+
+local ESPGroupBody = Instance.new("Frame")
+ESPGroupBody.Size = UDim2.new(1, 0, 0, 0)
+ESPGroupBody.AutomaticSize = Enum.AutomaticSize.Y
+ESPGroupBody.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+ESPGroupBody.BorderSizePixel = 0
+ESPGroupBody.LayoutOrder = getNewOrder()
+ESPGroupBody.Parent = MainScroll
+Instance.new("UICorner", ESPGroupBody).CornerRadius = UDim.new(0, 6)
+
+local ESPGroupBodyLayout = Instance.new("UIListLayout", ESPGroupBody)
+ESPGroupBodyLayout.Padding = UDim.new(0, 6)
+ESPGroupBodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local ESPGroupBodyPadding = Instance.new("UIPadding", ESPGroupBody)
+ESPGroupBodyPadding.PaddingTop = UDim.new(0, 8)
+ESPGroupBodyPadding.PaddingBottom = UDim.new(0, 8)
+ESPGroupBodyPadding.PaddingLeft = UDim.new(0, 8)
+ESPGroupBodyPadding.PaddingRight = UDim.new(0, 8)
+
+local espGroupExpanded = true
+registerButton(ESPGroupHeader, function()
+    espGroupExpanded = not espGroupExpanded
+    ESPGroupBody.Visible = espGroupExpanded
+    ESPGroupHeader.Text = espGroupExpanded and "▼  透视类" or "▶  透视类"
+end)
+
 createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
 createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
 createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
-createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end)
+createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end, ESPGroupBody)
+createToggle("透视血条", Config.ShowESPHealth, function(v) Config.ShowESPHealth = v end, ESPGroupBody)
 createToggle("自动预判", Config.Prediction, function(v) Config.Prediction = v end)
 createToggle("显示目标框", Config.ShowTargetUI, function(v)
     Config.ShowTargetUI = v
@@ -917,6 +959,7 @@ end)
 
 -- ================= ESP =================
 local function applyESPHealth(model, isWhite)
+    if not Config.ShowESPHealth then return end
     if not isEntityAlive(model) then return end
     local head = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
     local hum = model:FindFirstChildOfClass("Humanoid")
@@ -1050,7 +1093,7 @@ task.spawn(function()
             for _, d in ipairs(workspace:GetDescendants()) do
                 if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
                     local m = d:FindFirstAncestorOfClass("Model")
-                    if not m or not seen[m] or not isEntityAlive(m) then
+                    if (not Config.ShowESPHealth) or (not m) or (not seen[m]) or (not isEntityAlive(m)) then
                         d:Destroy()
                     end
                 end
@@ -1140,4 +1183,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[移动端适配版·右侧顶部缩小开关] 已注入。")
+print("[移动端适配版·透视类折叠] 已注入。")
