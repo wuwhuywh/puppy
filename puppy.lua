@@ -1,4 +1,4 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 碰撞箱类折叠 + 部位切换 + 扩大头部
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -15,6 +15,7 @@ local Config = {
     PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
     ShowSelfHP = true,
     ShowESPHealth = true,
+    BigHead = false, HeadScale = 3,
 }
 
 -- ================= 队伍系统 Adapter =================
@@ -142,6 +143,44 @@ end
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+
+-- ================= 扩大头部：原始尺寸存储 =================
+local OrigHeadSize = setmetatable({}, {__mode = "k"})
+
+local function processBigHead(model)
+    if not model or not model.Parent then return end
+    local head = model:FindFirstChild("Head")
+    if not head or not head:IsA("BasePart") then return end
+
+    if Config.BigHead then
+        local orig = OrigHeadSize[head]
+        if not orig then
+            orig = head.Size
+            OrigHeadSize[head] = orig
+        end
+        local target = orig * Config.HeadScale
+        if (head.Size - target).Magnitude > 0.001 then
+            head.Size = target
+        end
+    else
+        local orig = OrigHeadSize[head]
+        if orig then
+            if (head.Size - orig).Magnitude > 0.001 then
+                head.Size = orig
+            end
+            OrigHeadSize[head] = nil
+        end
+    end
+end
+
+local function restoreAllHeads()
+    for head, orig in pairs(OrigHeadSize) do
+        if head and head.Parent then
+            pcall(function() head.Size = orig end)
+        end
+    end
+    OrigHeadSize = setmetatable({}, {__mode = "k"})
+end
 
 -- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
@@ -329,7 +368,7 @@ local UIListLayout = Instance.new("UIListLayout", MainScroll)
 UIListLayout.Padding = UDim.new(0, 8)
 UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 
--- 缩小开关：Panel 右侧外侧 4px，顶部与 Panel 顶部齐平，跟随 Panel 拖动
+-- 缩小开关：Panel 右侧外侧 4px，顶部与 Panel 顶部齐平
 local MinBtn = Instance.new("TextButton", Panel)
 MinBtn.Size = UDim2.new(0, 30, 0, 30)
 MinBtn.AnchorPoint = Vector2.new(0, 0)
@@ -501,51 +540,70 @@ local function createToggle(labelText, initialValue, callback, parentOverride)
     end)
 end
 
+-- 通用折叠组构造器（返回 body frame，供 createToggle 的 parentOverride 使用）
+local function createCollapsibleGroup(title, defaultExpanded)
+    local header = Instance.new("TextButton")
+    header.Size = UDim2.new(1, 0, 0, 28)
+    header.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    header.Text = (defaultExpanded and "▼  " or "▶  ") .. title
+    header.TextColor3 = Color3.fromRGB(230, 230, 230)
+    header.TextSize = 13
+    header.Font = Enum.Font.GothamBold
+    header.TextXAlignment = Enum.TextXAlignment.Left
+    header.AutoButtonColor = false
+    header.LayoutOrder = getNewOrder()
+    header.Parent = MainScroll
+    Instance.new("UICorner", header).CornerRadius = UDim.new(0, 6)
+
+    local body = Instance.new("Frame")
+    body.Size = UDim2.new(1, 0, 0, 0)
+    body.AutomaticSize = Enum.AutomaticSize.Y
+    body.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+    body.BorderSizePixel = 0
+    body.LayoutOrder = getNewOrder()
+    body.Visible = defaultExpanded
+    body.Parent = MainScroll
+    Instance.new("UICorner", body).CornerRadius = UDim.new(0, 6)
+
+    local layout = Instance.new("UIListLayout", body)
+    layout.Padding = UDim.new(0, 6)
+    layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+    local padding = Instance.new("UIPadding", body)
+    padding.PaddingTop = UDim.new(0, 8)
+    padding.PaddingBottom = UDim.new(0, 8)
+    padding.PaddingLeft = UDim.new(0, 8)
+    padding.PaddingRight = UDim.new(0, 8)
+
+    local expanded = defaultExpanded
+    registerButton(header, function()
+        expanded = not expanded
+        body.Visible = expanded
+        header.Text = (expanded and "▼  " or "▶  ") .. title
+    end)
+
+    return body
+end
+
 -- ================= 透视类折叠组 =================
-local ESPGroupHeader = Instance.new("TextButton")
-ESPGroupHeader.Size = UDim2.new(1, 0, 0, 28)
-ESPGroupHeader.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
-ESPGroupHeader.Text = "▼  透视类"
-ESPGroupHeader.TextColor3 = Color3.fromRGB(230, 230, 230)
-ESPGroupHeader.TextSize = 13
-ESPGroupHeader.Font = Enum.Font.GothamBold
-ESPGroupHeader.TextXAlignment = Enum.TextXAlignment.Left
-ESPGroupHeader.AutoButtonColor = false
-ESPGroupHeader.LayoutOrder = getNewOrder()
-ESPGroupHeader.Parent = MainScroll
-Instance.new("UICorner", ESPGroupHeader).CornerRadius = UDim.new(0, 6)
+local ESPGroupBody = createCollapsibleGroup("透视类", true)
 
-local ESPGroupBody = Instance.new("Frame")
-ESPGroupBody.Size = UDim2.new(1, 0, 0, 0)
-ESPGroupBody.AutomaticSize = Enum.AutomaticSize.Y
-ESPGroupBody.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-ESPGroupBody.BorderSizePixel = 0
-ESPGroupBody.LayoutOrder = getNewOrder()
-ESPGroupBody.Parent = MainScroll
-Instance.new("UICorner", ESPGroupBody).CornerRadius = UDim.new(0, 6)
+-- ================= 碰撞箱类折叠组 =================
+local CollisionGroupBody = createCollapsibleGroup("碰撞箱类", true)
 
-local ESPGroupBodyLayout = Instance.new("UIListLayout", ESPGroupBody)
-ESPGroupBodyLayout.Padding = UDim.new(0, 6)
-ESPGroupBodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
-
-local ESPGroupBodyPadding = Instance.new("UIPadding", ESPGroupBody)
-ESPGroupBodyPadding.PaddingTop = UDim.new(0, 8)
-ESPGroupBodyPadding.PaddingBottom = UDim.new(0, 8)
-ESPGroupBodyPadding.PaddingLeft = UDim.new(0, 8)
-ESPGroupBodyPadding.PaddingRight = UDim.new(0, 8)
-
-local espGroupExpanded = true
-registerButton(ESPGroupHeader, function()
-    espGroupExpanded = not espGroupExpanded
-    ESPGroupBody.Visible = espGroupExpanded
-    ESPGroupHeader.Text = espGroupExpanded and "▼  透视类" or "▶  透视类"
-end)
-
+-- ================= 主控件（按显示顺序） =================
 createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
 createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
 createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
+
+-- 透视类内容
 createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end, ESPGroupBody)
 createToggle("透视血条", Config.ShowESPHealth, function(v) Config.ShowESPHealth = v end, ESPGroupBody)
+
+-- 碰撞箱类内容
+createToggle("扩大头部", Config.BigHead, function(v) Config.BigHead = v end, CollisionGroupBody)
+
+-- 其余主控件
 createToggle("自动预判", Config.Prediction, function(v) Config.Prediction = v end)
 createToggle("显示目标框", Config.ShowTargetUI, function(v)
     Config.ShowTargetUI = v
@@ -916,7 +974,9 @@ local function UnloadAim()
     isUnloaded = true
     Config.Enabled = false
     Config.ESP = false
+    Config.BigHead = false
     pcall(function() RunService:UnbindFromRenderStep("AimAssistAim") end)
+    restoreAllHeads()
     for model in pairs(activeHighlights) do removeESP(model) end
     activeHighlights = {}
     cleanupESPHealth()
@@ -954,6 +1014,21 @@ task.spawn(function()
         end
         NPCCache = newCache
         task.wait(0.5)
+    end
+end)
+
+-- ================= 扩大头部 主循环 =================
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.3)
+        if Config.BigHead or next(OrigHeadSize) then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LP and p.Character then processBigHead(p.Character) end
+            end
+            for _, npc in ipairs(NPCCache) do
+                if npc and npc.Parent then processBigHead(npc) end
+            end
+        end
     end
 end)
 
@@ -1183,4 +1258,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[移动端适配版·透视类折叠] 已注入。")
+print("[移动端适配版·碰撞箱分页] 已注入。")
