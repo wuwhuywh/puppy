@@ -1,686 +1,1089 @@
---=====================================================================
---  刀刃球 Blade Ball | 自动弹反
---  功能：精准(1-100) / 范围(1-10) 滑动条 + 自动调整 + 脚下检测圈
---        拟人化随机延迟 + 精准上限保护
---        [新增] 收起时销毁面板 ScreenGui + 双重 Kick Hook
---=====================================================================
+local ws = game:GetService("Workspace")
+local rs = game:GetService("RunService")
+local uis = game:GetService("UserInputService")
+local pps = game:GetService("ProximityPromptService")
+local plrs = game:GetService("Players")
+local lighting = game:GetService("Lighting")
+local cg = game:GetService("CoreGui")
 
-local Players             = game:GetService("Players")
-local UserInputService    = game:GetService("UserInputService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
-local RunService          = game:GetService("RunService")
+local cam = ws.CurrentCamera
+local lplr = plrs.LocalPlayer
 
-local LocalPlayer = Players.LocalPlayer
-local Camera      = workspace.CurrentCamera
-local PlayerGui   = LocalPlayer:WaitForChild("PlayerGui")
-
---=====================================================================
---  防护模块：Kick Hook
---  放在最顶部，先于任何 UI / 游戏逻辑生效
---  两种方式互相兜底：
---    1) hookmetamethod 拦截 __namecall，覆盖 "LocalPlayer:Kick()"
---    2) hookfunction 拦截 LocalPlayer.Kick 本身，覆盖局部化引用
---=====================================================================
-do
-    -- 方式一：__namecall
-    pcall(function()
-        local oldNamecall
-        oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-            local method = getnamecallmethod()
-            if self == LocalPlayer and (method == "Kick" or method == "kick") then
-                return -- 静默拦截
-            end
-            return oldNamecall(self, ...)
-        end)
-    end)
-
-    -- 方式二：直接替换 LocalPlayer.Kick
-    pcall(function()
-        if typeof(hookfunction) == "function" then
-            local oldKick = LocalPlayer.Kick
-            LocalPlayer.Kick = newcclosure(function(self, ...)
-                if self == LocalPlayer then
-                    return -- 静默拦截
-                end
-                return oldKick(self, ...)
-            end)
-        end
-    end)
-end
-
---------------------------------------------------------------------
--- 1. 配置与状态
---------------------------------------------------------------------
-local CONFIG = {
-    BaseRadius      = 2.0,   -- 范围=1 时圆圈半径(studs)
-    BaseWindow      = 0.45,  -- 精准=1 时的时间窗口(秒)
-    MinWindow       = 0.03,  -- 精准=100 时的时间窗口(秒)
-    WindowFloor     = 0.05,  -- 时间窗口地板
-    ParryCooldown   = 0.15,  -- 两次弹反最小间隔
-    CircleHeight    = 2.8,   -- 圆圈在脚下多深
-    CircleTrans     = 0.72,  -- 圆圈透明度
-    HumanDelayMin   = 0.02,  -- 拟人化延迟下限
-    HumanDelayMax   = 0.08,  -- 拟人化延迟上限
-    PrecisionCap    = 95,    -- 自动调整时精准上限
+local toggles = {
+    AimAssist = false,
+    ESP = false,
+    PlayerESP = false,
+    Hitboxes = false,
+    Fullbright = false,
+    InstantInteract = false,
+    DelCorpses = false,
+    Speed = false,
+    HealthBars = true,
+    InfAmmo = false,
+    -- 优化
+    LowVisuals = false,
+    InstanceOptimizer = false,
+    ParticleCap = false,
+    UltraPotato = false,
 }
 
-local STATE = {
-    Enabled    = false,
-    ShowCircle = true,
-    AutoAdjust = true,
-    Precision  = 50,
-    Range      = 5,
-    ParryCount = 0,
-    LastParry  = 0,
-    CurrentBallSpeed = 0,
+local cfg = {
+    aimStrength = 0.5,
+    fov = 60,
+    targetPart = "Head",
+    maxDist = 500,
+    delCorpses = true,
+    maxEsp = 10,
+    espFill = Color3.fromRGB(255, 0, 0),
+    espOutline = Color3.fromRGB(255, 255, 255),
+    fillTrans = 0.5,
+    outTrans = 0,
+    scanRate = 0.5,
+    speed = 16,
 }
 
-local THEME = {
-    Accent  = Color3.fromRGB(0, 170, 255),
-    BG      = Color3.fromRGB(24, 24, 30),
-    BG2     = Color3.fromRGB(36, 36, 44),
-    Text    = Color3.fromRGB(235, 235, 240),
-    SubText = Color3.fromRGB(150, 150, 162),
-    Green   = Color3.fromRGB(0, 196, 120),
-    Red     = Color3.fromRGB(230, 70, 70),
-    Orange  = Color3.fromRGB(255, 160, 40),
+local hitboxCfg = {
+    enabled = true,
+    part = "Head",
+    size = Vector3.new(2, 2, 2),
+    show = true,
+    color = BrickColor.new("Bright red"),
+    trans = 0.7,
+    refreshRate = 1
 }
 
---------------------------------------------------------------------
--- 2. UI 工具
---------------------------------------------------------------------
-local function addCorner(parent, radius)
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, radius)
-    c.Parent = parent
-    return c
+-- ===== 界面初始化 =====
+local gui = Instance.new("ScreenGui")
+gui.Name = "OmniMenu"
+gui.Parent = cg
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.ResetOnSpawn = false
+
+local main = Instance.new("Frame")
+main.Name = "main"
+main.Parent = gui
+main.BackgroundColor3 = Color3.fromRGB(28, 28, 33)
+main.BorderSizePixel = 0
+main.Position = UDim2.new(0.05, 0, 0.2, 0)
+main.Size = UDim2.new(0, 220, 0, 460)
+main.Active = true
+main.Draggable = true
+main.ClipsDescendants = true
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 10)
+mainCorner.Parent = main
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(60, 60, 72)
+mainStroke.Thickness = 1
+mainStroke.Transparency = 0.4
+mainStroke.Parent = main
+
+local title = Instance.new("TextLabel")
+title.Parent = main
+title.BackgroundColor3 = Color3.fromRGB(22, 22, 27)
+title.Size = UDim2.new(1, 0, 0, 36)
+title.Font = Enum.Font.GothamBold
+title.Text = "  辅助菜单"
+title.TextColor3 = Color3.fromRGB(235, 235, 240)
+title.TextSize = 14
+title.BorderSizePixel = 0
+title.TextXAlignment = Enum.TextXAlignment.Left
+
+local minBtn = Instance.new("TextButton")
+minBtn.Parent = main
+minBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
+minBtn.Position = UDim2.new(1, -32, 0, 6)
+minBtn.Size = UDim2.new(0, 24, 0, 24)
+minBtn.Font = Enum.Font.GothamBold
+minBtn.Text = "−"
+minBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
+minBtn.TextSize = 16
+minBtn.BorderSizePixel = 0
+minBtn.AutoButtonColor = false
+minBtn.ZIndex = 10
+
+local minCorner = Instance.new("UICorner")
+minCorner.CornerRadius = UDim.new(0, 6)
+minCorner.Parent = minBtn
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Name = "Scroll"
+scroll.Parent = main
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.Position = UDim2.new(0, 0, 0, 42)
+scroll.Size = UDim2.new(1, 0, 1, -46)
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.ScrollBarThickness = 3
+scroll.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 95)
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+
+local layout = Instance.new("UIListLayout")
+layout.Parent = scroll
+layout.Padding = UDim.new(0, 6)
+layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local isMin = false
+local origSize = main.Size
+
+minBtn.MouseButton1Click:Connect(function()
+    isMin = not isMin
+    if isMin then
+        origSize = main.Size
+        scroll.Visible = false
+        title.Visible = false
+        main.Size = UDim2.new(0, 36, 0, 36)
+        minBtn.Position = UDim2.new(0, 6, 0, 6)
+        minBtn.Text = "+"
+        minBtn.BackgroundColor3 = Color3.fromRGB(60, 170, 90)
+    else
+        main.Size = origSize
+        scroll.Visible = true
+        title.Visible = true
+        minBtn.Position = UDim2.new(1, -32, 0, 6)
+        minBtn.Text = "−"
+        minBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
+    end
+end)
+
+-- 分组标题
+local function createSection(name)
+    local lbl = Instance.new("TextLabel")
+    lbl.Parent = scroll
+    lbl.BackgroundTransparency = 1
+    lbl.Size = UDim2.new(0.9, 0, 0, 20)
+    lbl.Font = Enum.Font.GothamBold
+    lbl.Text = "  " .. name
+    lbl.TextColor3 = Color3.fromRGB(130, 130, 145)
+    lbl.TextSize = 11
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.BorderSizePixel = 0
 end
 
-local function addStroke(parent, color, thickness, transparency)
-    local s = Instance.new("UIStroke")
-    s.Color = color
-    s.Thickness = thickness
-    s.Transparency = transparency
-    s.Parent = parent
-    return s
-end
+local function createToggle(name, key)
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(0.9, 0, 0, 36)
+    row.BackgroundColor3 = Color3.fromRGB(38, 38, 44)
+    row.BorderSizePixel = 0
+    row.Text = ""
+    row.AutoButtonColor = false
+    row.Parent = scroll
+    local rc = Instance.new("UICorner")
+    rc.CornerRadius = UDim.new(0, 8)
+    rc.Parent = row
 
-local function makeLabel(parent, props)
-    local label = Instance.new("TextLabel")
-    label.BackgroundTransparency = 1
-    label.Font = Enum.Font.GothamMedium
-    label.TextSize = 14
-    label.TextColor3 = THEME.Text
-    for k, v in pairs(props) do label[k] = v end
-    label.Parent = parent
-    return label
-end
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.Size = UDim2.new(1, -66, 1, 0)
+    lbl.Font = Enum.Font.Gotham
+    lbl.Text = name
+    lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
 
-local function makeDraggable(frame, handle, onTap)
-    handle = handle or frame
-    local dragging, dragStart, startPos, moved = false, nil, nil, 0
-
-    handle.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            moved = 0
-            dragStart = input.Position
-            startPos = frame.Position
-        end
-    end)
-
-    UserInputService.InputChanged:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch then
-            local delta = input.Position - dragStart
-            if delta.Magnitude > moved then moved = delta.Magnitude end
-            frame.Position = UDim2.new(
-                startPos.X.Scale, startPos.X.Offset + delta.X,
-                startPos.Y.Scale, startPos.Y.Offset + delta.Y
-            )
-        end
-    end)
-
-    UserInputService.InputEnded:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-            if onTap and moved < 6 then onTap() end
-        end
-    end)
-end
-
-local function makeSlider(parent, props)
-    local container = Instance.new("Frame")
-    container.Size = UDim2.new(1, -24, 0, 38)
-    container.Position = UDim2.fromOffset(12, props.Y)
-    container.BackgroundTransparency = 1
-    container.Parent = parent
-
-    local label = makeLabel(container, {
-        Text = props.Label .. "：" .. props.Default,
-        Size = UDim2.new(1, 0, 0, 16),
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextSize = 13,
-        TextColor3 = THEME.SubText,
-    })
-
-    local track = Instance.new("Frame")
-    track.Size = UDim2.new(1, 0, 0, 8)
-    track.Position = UDim2.new(0, 0, 0, 24)
-    track.BackgroundColor3 = THEME.BG2
-    track.BorderSizePixel = 0
-    track.Parent = container
-    addCorner(track, 4)
-
-    local fill = Instance.new("Frame")
-    fill.Size = UDim2.new((props.Default - props.Min) / (props.Max - props.Min), 0, 1, 0)
-    fill.BackgroundColor3 = THEME.Accent
-    fill.BorderSizePixel = 0
-    fill.Parent = track
-    addCorner(fill, 4)
+    local sw = Instance.new("Frame")
+    sw.Size = UDim2.new(0, 40, 0, 20)
+    sw.Position = UDim2.new(1, -52, 0.5, -10)
+    sw.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
+    sw.BorderSizePixel = 0
+    sw.Parent = row
+    local swc = Instance.new("UICorner")
+    swc.CornerRadius = UDim.new(1, 0)
+    swc.Parent = sw
 
     local knob = Instance.new("Frame")
-    knob.Size = UDim2.fromOffset(14, 14)
-    knob.Position = UDim2.new((props.Default - props.Min) / (props.Max - props.Min), -7, 0.5, -7)
-    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.Size = UDim2.new(0, 16, 0, 16)
+    knob.Position = UDim2.new(0, 2, 0.5, -8)
+    knob.BackgroundColor3 = Color3.fromRGB(235, 235, 240)
     knob.BorderSizePixel = 0
-    knob.Parent = track
-    addCorner(knob, 999)
+    knob.Parent = sw
+    local kc = Instance.new("UICorner")
+    kc.CornerRadius = UDim.new(1, 0)
+    kc.Parent = knob
 
-    local value = props.Default
+    local function refresh()
+        if toggles[key] then
+            sw.BackgroundColor3 = Color3.fromRGB(60, 170, 90)
+            knob.Position = UDim2.new(1, -18, 0.5, -8)
+        else
+            sw.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
+            knob.Position = UDim2.new(0, 2, 0.5, -8)
+        end
+    end
+    refresh()
+
+    row.MouseButton1Click:Connect(function()
+        toggles[key] = not toggles[key]
+        refresh()
+        if key == "ESP" and not toggles.ESP then
+            for _, v in ipairs(ws:GetDescendants()) do
+                if v.Name == "NPCHighlight" then v:Destroy() end
+            end
+        end
+    end)
+end
+
+local function createSlider(name, minV, maxV, def, cb)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(0.9, 0, 0, 44)
+    row.BackgroundColor3 = Color3.fromRGB(38, 38, 44)
+    row.BorderSizePixel = 0
+    row.Parent = scroll
+    local rc = Instance.new("UICorner")
+    rc.CornerRadius = UDim.new(0, 8)
+    rc.Parent = row
+
+    local lbl = Instance.new("TextLabel")
+    lbl.BackgroundTransparency = 1
+    lbl.Position = UDim2.new(0, 12, 0, 5)
+    lbl.Size = UDim2.new(1, -70, 0, 16)
+    lbl.Font = Enum.Font.Gotham
+    lbl.Text = name
+    lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
+    lbl.TextSize = 12
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = row
+
+    local valLbl = Instance.new("TextLabel")
+    valLbl.BackgroundTransparency = 1
+    valLbl.Position = UDim2.new(1, -60, 0, 5)
+    valLbl.Size = UDim2.new(0, 48, 0, 16)
+    valLbl.Font = Enum.Font.Gotham
+    valLbl.Text = tostring(def)
+    valLbl.TextColor3 = Color3.fromRGB(150, 150, 165)
+    valLbl.TextSize = 12
+    valLbl.TextXAlignment = Enum.TextXAlignment.Right
+    valLbl.Parent = row
+
+    local back = Instance.new("Frame")
+    back.BackgroundColor3 = Color3.fromRGB(22, 22, 27)
+    back.Position = UDim2.new(0, 12, 0, 30)
+    back.Size = UDim2.new(1, -24, 0, 6)
+    back.BorderSizePixel = 0
+    back.Parent = row
+    local bc = Instance.new("UICorner")
+    bc.CornerRadius = UDim.new(1, 0)
+    bc.Parent = back
+
+    local fill = Instance.new("Frame")
+    fill.BackgroundColor3 = Color3.fromRGB(60, 170, 90)
+    fill.Size = UDim2.new((def - minV) / (maxV - minV), 0, 1, 0)
+    fill.BorderSizePixel = 0
+    fill.Parent = back
+    local fc = Instance.new("UICorner")
+    fc.CornerRadius = UDim.new(1, 0)
+    fc.Parent = fill
+
     local dragging = false
-
-    local function setValue(v, fire)
-        v = math.clamp(v, props.Min, props.Max)
-        if props.Integer then v = math.floor(v + 0.5) end
-        value = v
-        local ratio = (v - props.Min) / (props.Max - props.Min)
-        fill.Size = UDim2.new(ratio, 0, 1, 0)
-        knob.Position = UDim2.new(ratio, -7, 0.5, -7)
-        label.Text = props.Label .. "：" .. (props.Integer and tostring(math.floor(v))
-            or string.format("%.1f", v))
-        if fire and props.OnChanged then props.OnChanged(v) end
+    local function update(input)
+        local pos = math.clamp((input.Position.X - back.AbsolutePosition.X) / back.AbsoluteSize.X, 0, 1)
+        fill.Size = UDim2.new(pos, 0, 1, 0)
+        local val = minV + (maxV - minV) * pos
+        val = math.floor(val * 100) / 100
+        valLbl.Text = tostring(val)
+        if cb then cb(val) end
     end
 
-    local function updateFromX(x)
-        local absX  = track.AbsolutePosition.X
-        local width = track.AbsoluteSize.X
-        if width <= 0 then return end
-        local ratio = math.clamp((x - absX) / width, 0, 1)
-        setValue(props.Min + ratio * (props.Max - props.Min), true)
-    end
-
-    container.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
+    back.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = true
-            updateFromX(input.Position.X)
+            update(input)
         end
     end)
 
-    UserInputService.InputChanged:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch then
-            updateFromX(input.Position.X)
-        end
-    end)
-
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
+    uis.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging = false
         end
     end)
 
-    return {
-        SetValue = function(v) setValue(v, false) end,
-        GetValue = function() return value end,
-    }
-end
-
---------------------------------------------------------------------
--- 3. 创建 UI
---   mainGui   : 面板，收起时 Parent = nil（彻底离开数据模型）
---   floatGui  : 悬浮球，常驻，特征极小
---------------------------------------------------------------------
-local viewport = Camera.ViewportSize
-
--- 悬浮球 ScreenGui（常驻）
-local floatGui = Instance.new("ScreenGui")
-floatGui.Name = "BladeBallFloat"
-floatGui.ResetOnSpawn = false
-floatGui.IgnoreGuiInset = true
-floatGui.DisplayOrder = 1000
-floatGui.Parent = PlayerGui
-
--- 面板 ScreenGui（可被整体移除）
-local mainGui = Instance.new("ScreenGui")
-mainGui.Name = "BladeBallMain"
-mainGui.ResetOnSpawn = false
-mainGui.IgnoreGuiInset = true
-mainGui.DisplayOrder = 999
-mainGui.Parent = PlayerGui
-
--- ===== 主面板 =====
-local panel = Instance.new("Frame")
-panel.Name = "Panel"
-panel.Size = UDim2.fromOffset(260, 292)
-panel.Position = UDim2.fromOffset(math.max(20, viewport.X - 280), 64)
-panel.BackgroundColor3 = THEME.BG
-panel.BorderSizePixel = 0
-panel.Parent = mainGui
-addCorner(panel, 10)
-addStroke(panel, THEME.Accent, 1, 0.55)
-
-local titleBar = Instance.new("Frame")
-titleBar.Size = UDim2.new(1, 0, 0, 34)
-titleBar.BackgroundColor3 = THEME.BG2
-titleBar.BorderSizePixel = 0
-titleBar.Parent = panel
-addCorner(titleBar, 10)
-
-local titleMask = Instance.new("Frame")
-titleMask.Size = UDim2.new(1, 0, 0, 10)
-titleMask.Position = UDim2.new(0, 0, 1, -10)
-titleMask.BackgroundColor3 = THEME.BG2
-titleMask.BorderSizePixel = 0
-titleMask.Parent = titleBar
-
-makeLabel(titleBar, {
-    Text = "刀刃球助手",
-    Size = UDim2.new(1, -80, 1, 0),
-    Position = UDim2.fromOffset(12, 0),
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Font = Enum.Font.GothamBold,
-    TextSize = 14,
-})
-
-local collapseBtn = Instance.new("TextButton")
-collapseBtn.Size = UDim2.fromOffset(24, 24)
-collapseBtn.Position = UDim2.new(1, -32, 0, 5)
-collapseBtn.BackgroundColor3 = THEME.Red
-collapseBtn.Text = "—"
-collapseBtn.TextColor3 = Color3.new(1, 1, 1)
-collapseBtn.Font = Enum.Font.GothamBold
-collapseBtn.TextSize = 14
-collapseBtn.AutoButtonColor = false
-collapseBtn.Parent = titleBar
-addCorner(collapseBtn, 6)
-
-local toggleBtn = Instance.new("TextButton")
-toggleBtn.Size = UDim2.new(1, -24, 0, 38)
-toggleBtn.Position = UDim2.fromOffset(12, 44)
-toggleBtn.BackgroundColor3 = THEME.BG2
-toggleBtn.Text = "自动弹反：关"
-toggleBtn.TextColor3 = THEME.Text
-toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.TextSize = 14
-toggleBtn.AutoButtonColor = false
-toggleBtn.Parent = panel
-addCorner(toggleBtn, 8)
-local toggleStroke = addStroke(toggleBtn, THEME.Red, 1, 0.25)
-
-local smooth = { precision = STATE.Precision, range = STATE.Range }
-
-local precisionSlider = makeSlider(panel, {
-    Label = "精准", Min = 1, Max = 100, Default = STATE.Precision,
-    Y = 90, Integer = true,
-    OnChanged = function(v)
-        STATE.Precision = v
-        smooth.precision = v
-    end,
-})
-
-local rangeSlider = makeSlider(panel, {
-    Label = "范围", Min = 1, Max = 10, Default = STATE.Range,
-    Y = 132, Integer = true,
-    OnChanged = function(v)
-        STATE.Range = v
-        smooth.range = v
-    end,
-})
-
-local autoBtn = Instance.new("TextButton")
-autoBtn.Size = UDim2.new(1, -24, 0, 28)
-autoBtn.Position = UDim2.fromOffset(12, 178)
-autoBtn.BackgroundColor3 = THEME.BG2
-autoBtn.Text = "自动调整：开"
-autoBtn.TextColor3 = THEME.Text
-autoBtn.Font = Enum.Font.GothamBold
-autoBtn.TextSize = 13
-autoBtn.AutoButtonColor = false
-autoBtn.Parent = panel
-addCorner(autoBtn, 6)
-local autoStroke = addStroke(autoBtn, THEME.Green, 1, 0.2)
-
-local circleBtn = Instance.new("TextButton")
-circleBtn.Size = UDim2.new(1, -24, 0, 28)
-circleBtn.Position = UDim2.fromOffset(12, 212)
-circleBtn.BackgroundColor3 = THEME.BG2
-circleBtn.Text = "显示圆圈：开"
-circleBtn.TextColor3 = THEME.Text
-circleBtn.Font = Enum.Font.GothamBold
-circleBtn.TextSize = 13
-circleBtn.AutoButtonColor = false
-circleBtn.Parent = panel
-addCorner(circleBtn, 6)
-local circleStroke = addStroke(circleBtn, THEME.Green, 1, 0.2)
-
-local statusLabel = makeLabel(panel, {
-    Text = "状态：待机",
-    Size = UDim2.new(1, -24, 0, 24),
-    Position = UDim2.fromOffset(12, 250),
-    TextXAlignment = Enum.TextXAlignment.Left,
-    TextSize = 12,
-    TextColor3 = THEME.SubText,
-})
-
--- ===== 悬浮球（在 floatGui 里）=====
-local floatBtn = Instance.new("TextButton")
-floatBtn.Size = UDim2.fromOffset(54, 54)
-floatBtn.Position = UDim2.fromOffset(math.max(20, viewport.X - 74), 300)
-floatBtn.BackgroundColor3 = THEME.BG2
-floatBtn.Text = "刃"
-floatBtn.TextColor3 = THEME.Text
-floatBtn.Font = Enum.Font.GothamBold
-floatBtn.TextSize = 22
-floatBtn.AutoButtonColor = false
-floatBtn.Visible = false
-floatBtn.Parent = floatGui
-addCorner(floatBtn, 999)
-local floatStroke = addStroke(floatBtn, THEME.Accent, 2, 0.2)
-
---------------------------------------------------------------------
--- 4. 刷新 UI
---------------------------------------------------------------------
-local function refreshUI()
-    if STATE.Enabled then
-        toggleBtn.Text = "自动弹反：开"
-        toggleBtn.BackgroundColor3 = THEME.Green
-        toggleBtn.TextColor3 = Color3.new(1, 1, 1)
-        toggleStroke.Color = THEME.Green
-        toggleStroke.Transparency = 0.2
-        floatBtn.BackgroundColor3 = THEME.Green
-        floatStroke.Color = THEME.Green
-        statusLabel.TextColor3 = THEME.Green
-    else
-        toggleBtn.Text = "自动弹反：关"
-        toggleBtn.BackgroundColor3 = THEME.BG2
-        toggleBtn.TextColor3 = THEME.Text
-        toggleStroke.Color = THEME.Red
-        toggleStroke.Transparency = 0.25
-        floatBtn.BackgroundColor3 = THEME.BG2
-        floatStroke.Color = THEME.Accent
-        statusLabel.TextColor3 = THEME.SubText
-    end
-
-    autoBtn.Text = "自动调整：" .. (STATE.AutoAdjust and "开" or "关")
-    autoBtn.BackgroundColor3 = STATE.AutoAdjust and THEME.Green or THEME.BG2
-    autoBtn.TextColor3 = STATE.AutoAdjust and Color3.new(1, 1, 1) or THEME.Text
-    autoStroke.Color = STATE.AutoAdjust and THEME.Green or THEME.Red
-
-    circleBtn.Text = "显示圆圈：" .. (STATE.ShowCircle and "开" or "关")
-    circleBtn.BackgroundColor3 = STATE.ShowCircle and THEME.Green or THEME.BG2
-    circleBtn.TextColor3 = STATE.ShowCircle and Color3.new(1, 1, 1) or THEME.Text
-    circleStroke.Color = STATE.ShowCircle and THEME.Green or THEME.Red
-
-    if STATE.Enabled then
-        statusLabel.Text = string.format("精准 %d | 范围 %d | 弹反 %d 次",
-            STATE.Precision, STATE.Range, STATE.ParryCount)
-    else
-        statusLabel.Text = "状态：待机"
-    end
-end
-refreshUI()
-
---------------------------------------------------------------------
--- 5. 交互绑定
---------------------------------------------------------------------
-toggleBtn.MouseButton1Click:Connect(function()
-    STATE.Enabled = not STATE.Enabled
-    refreshUI()
-end)
-
-autoBtn.MouseButton1Click:Connect(function()
-    STATE.AutoAdjust = not STATE.AutoAdjust
-    if STATE.AutoAdjust then
-        smooth.precision = STATE.Precision
-        smooth.range = STATE.Range
-    end
-    refreshUI()
-end)
-
-circleBtn.MouseButton1Click:Connect(function()
-    STATE.ShowCircle = not STATE.ShowCircle
-    refreshUI()
-end)
-
--- 收起：把整个面板 ScreenGui 从 PlayerGui 移除
-collapseBtn.MouseButton1Click:Connect(function()
-    mainGui.Parent = nil
-    floatBtn.Visible = true
-end)
-
--- 展开：重新挂载面板 ScreenGui
-makeDraggable(panel, titleBar)
-makeDraggable(floatBtn, floatBtn, function()
-    mainGui.Parent = PlayerGui
-    floatBtn.Visible = false
-end)
-
---------------------------------------------------------------------
--- 6. 脚下检测圈
---------------------------------------------------------------------
-local circle = Instance.new("Part")
-circle.Name = "BladeBallRangeCircle"
-circle.Shape = Enum.PartType.Cylinder
-circle.Anchored = true
-circle.CanCollide = false
-circle.CanQuery = false
-circle.CanTouch = false
-circle.CastShadow = false
-circle.Material = Enum.Material.Neon
-circle.Color = THEME.Accent
-circle.Transparency = 1
-circle.Size = Vector3.new(0.15, 2, 2)
-circle.CFrame = CFrame.new(0, -500, 0)
-circle.Parent = workspace
-
---------------------------------------------------------------------
--- 7. 核心逻辑
---------------------------------------------------------------------
-local ballStates = setmetatable({}, { __mode = "k" })
-local parried    = setmetatable({}, { __mode = "k" })
-
-local function getRootPosition()
-    local char = LocalPlayer.Character
-    if not char then return nil end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    return hrp and hrp.Position or nil
-end
-
-local function getBalls()
-    local folder = workspace:FindFirstChild("Balls")
-    if not folder then return {} end
-    local list = {}
-    for _, child in ipairs(folder:GetChildren()) do
-        if child:IsA("BasePart") and child:GetAttribute("realBall") ~= false then
-            list[#list + 1] = child
+    uis.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            update(input)
         end
-    end
-    return list
-end
-
-local function getRadius()
-    return CONFIG.BaseRadius * STATE.Range
-end
-
-local function getTimeWindow()
-    local t = (STATE.Precision - 1) / 99
-    local window = CONFIG.BaseWindow + (CONFIG.MinWindow - CONFIG.BaseWindow) * t
-    return math.max(CONFIG.WindowFloor, window)
-end
-
-local function fireParry()
-    local now = os.clock()
-    if now - STATE.LastParry < CONFIG.ParryCooldown then return end
-
-    STATE.LastParry = now
-    STATE.ParryCount += 1
-
-    local humanDelay = CONFIG.HumanDelayMin
-        + math.random() * (CONFIG.HumanDelayMax - CONFIG.HumanDelayMin)
-
-    task.delay(humanDelay, function()
-        if not STATE.Enabled then return end
-        pcall(function()
-            VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, 0)
-            VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, 0)
-        end)
     end)
-
-    refreshUI()
 end
 
-local function updateBallStates(now)
-    for _, ball in ipairs(getBalls()) do
-        local st = ballStates[ball]
-        if not st then
-            ballStates[ball] = {
-                lastPos = ball.Position,
-                lastTime = now,
-                speed = 0,
-                velocity = Vector3.zero,
-            }
+-- ===== 菜单项 =====
+createSection("常规")
+createToggle("自瞄辅助", "AimAssist")
+createToggle("NPC 透视", "ESP")
+createToggle("玩家透视", "PlayerESP")
+createToggle("大碰撞箱", "Hitboxes")
+createToggle("全亮", "Fullbright")
+createToggle("瞬间交互", "InstantInteract")
+createToggle("清理尸体", "DelCorpses")
+createToggle("移速修改", "Speed")
+createToggle("血量显示", "HealthBars")
+createToggle("无限子弹", "InfAmmo")
+
+createSection("参数设置")
+createSlider("自瞄强度", 0.01, 1.0, cfg.aimStrength, function(v) cfg.aimStrength = v end)
+createSlider("视野范围", 10, 300, cfg.fov, function(v) cfg.fov = v end)
+createSlider("碰撞箱尺寸", 1, 20, hitboxCfg.size.X, function(v) hitboxCfg.size = Vector3.new(v, v, v) end)
+createSlider("行走速度", 1, 100, cfg.speed, function(v) cfg.speed = v end)
+
+createSection("性能优化")
+createToggle("低画质", "LowVisuals")
+createToggle("实例优化", "InstanceOptimizer")
+createToggle("粒子限制", "ParticleCap")
+createToggle("极致土豆", "UltraPotato")
+
+uis.InputBegan:Connect(function(input, gpe)
+    if not gpe and input.KeyCode == Enum.KeyCode.RightControl then
+        main.Visible = not main.Visible
+    end
+end)
+
+-- ===== 移速修改 =====
+local lastSpeed = false
+
+uis.InputBegan:Connect(function(input, gpe)
+    if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
+        if toggles.Speed then
+            local hum = lplr.Character and lplr.Character:FindFirstChildOfClass("Humanoid")
+            if hum then hum.WalkSpeed = 16 end
+        end
+    end
+end)
+
+uis.InputEnded:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
+        if toggles.Speed then
+            local hum = lplr.Character and lplr.Character:FindFirstChildOfClass("Humanoid")
+            if hum then hum.WalkSpeed = cfg.speed end
+        end
+    end
+end)
+
+rs.Heartbeat:Connect(function()
+    local char = lplr.Character
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    if toggles.Speed ~= lastSpeed then
+        lastSpeed = toggles.Speed
+        if not toggles.Speed then
+            hum.WalkSpeed = 16
+        end
+    end
+
+    local shiftHeld = uis:IsKeyDown(Enum.KeyCode.LeftShift) or uis:IsKeyDown(Enum.KeyCode.RightShift)
+    if toggles.Speed and not shiftHeld then
+        hum.WalkSpeed = cfg.speed
+    end
+end)
+
+-- ===== 瞬间交互 =====
+local validTargets = {}
+
+pps.PromptShown:Connect(function(prompt)
+    if toggles.InstantInteract then
+        prompt.HoldDuration = 0
+    end
+end)
+
+-- ===== NPC 透视 =====
+local function applyEsp(model)
+    if not toggles.ESP then return end
+    local hl = model:FindFirstChild("NPCHighlight")
+    if not hl then
+        hl = Instance.new("Highlight")
+        hl.Name = "NPCHighlight"
+        hl.Parent = model
+    end
+    hl.FillColor = cfg.espFill
+    hl.OutlineColor = cfg.espOutline
+    hl.FillTransparency = cfg.fillTrans
+    hl.OutlineTransparency = cfg.outTrans
+    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+end
+
+-- ===== 玩家透视 =====
+local function applyPlayerESP(state)
+    for _, plr in ipairs(plrs:GetPlayers()) do
+        if plr == lplr then continue end
+        local char = plr.Character
+        if not char then continue end
+        local hl = char:FindFirstChild("PlayerHighlight")
+        if state then
+            if not hl then
+                hl = Instance.new("Highlight")
+                hl.Name = "PlayerHighlight"
+                hl.FillColor = Color3.fromRGB(0, 120, 255)
+                hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+                hl.FillTransparency = 0.5
+                hl.OutlineTransparency = 0
+                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                hl.Parent = char
+            end
         else
-            local dt = now - st.lastTime
-            if dt >= 0.02 then
-                local move = ball.Position - st.lastPos
-                st.velocity = move / dt
-                st.speed = st.velocity.Magnitude
-                st.lastPos = ball.Position
-                st.lastTime = now
-            end
+            if hl then hl:Destroy() end
         end
     end
 end
 
-local function applyAutoAdjust(now)
-    if not STATE.AutoAdjust then return end
-    local rootPos = getRootPosition()
-    if not rootPos then return end
+plrs.PlayerAdded:Connect(function(plr)
+    plr.CharacterAdded:Connect(function(char)
+        if not toggles.PlayerESP then return end
+        task.wait(0.5)
+        local hl = Instance.new("Highlight")
+        hl.Name = "PlayerHighlight"
+        hl.FillColor = Color3.fromRGB(0, 120, 255)
+        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+        hl.FillTransparency = 0.5
+        hl.OutlineTransparency = 0
+        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+        hl.Parent = char
+    end)
+end)
 
-    local balls = getBalls()
-    local bestEta, bestSpeed = math.huge, 0
+local lastPlayerESP = false
+rs.Heartbeat:Connect(function()
+    if toggles.PlayerESP ~= lastPlayerESP then
+        lastPlayerESP = toggles.PlayerESP
+        applyPlayerESP(toggles.PlayerESP)
+    end
+end)
 
-    for _, ball in ipairs(balls) do
-        local st = ballStates[ball]
-        if st and st.speed > 2 then
-            local dist = (ball.Position - rootPos).Magnitude
-            if dist > 0.5 then
-                local eta = dist / st.speed
-                if eta < bestEta then
-                    bestEta = eta
-                    bestSpeed = st.speed
-                end
-            end
-        end
+-- ===== 准星 =====
+local crossX = Drawing.new("Line")
+local crossY = Drawing.new("Line")
+crossX.Visible, crossY.Visible = true, true
+crossX.Thickness, crossY.Thickness = 2, 2
+crossX.Color, crossY.Color = Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255)
+
+local function refreshTargets()
+    if not (toggles.ESP or toggles.HealthBars) then return end
+    local tTargets = {}
+    local inRange = {}
+    local pPos = cam.CFrame.Position
+
+    if lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart") then
+        pPos = lplr.Character.HumanoidRootPart.Position
     end
 
-    if bestEta == math.huge then
-        STATE.CurrentBallSpeed = 0
-        return
-    end
-    STATE.CurrentBallSpeed = bestSpeed
+    for _, obj in ipairs(ws:GetChildren()) do
+        if not obj:IsA("Model") then continue end
+        if plrs:GetPlayerFromCharacter(obj) then continue end
 
-    local targetRange = math.clamp(1 + bestSpeed / 35, 1, 10)
-    local targetPrecision = math.clamp(100 - bestEta * 55, 5, CONFIG.PrecisionCap)
+        local root = obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart")
+        local objPos = root and root.Position
+        local dist = objPos and (objPos - pPos).Magnitude or math.huge
 
-    smooth.range     = smooth.range     + (targetRange     - smooth.range)     * 0.1
-    smooth.precision = smooth.precision + (targetPrecision - smooth.precision) * 0.1
-
-    local r = math.clamp(math.floor(smooth.range + 0.5), 1, 10)
-    local p = math.clamp(math.floor(smooth.precision + 0.5), 1, 100)
-
-    if r ~= STATE.Range then
-        STATE.Range = r
-        rangeSlider.SetValue(r)
-        if STATE.Enabled then refreshUI() end
-    end
-    if p ~= STATE.Precision then
-        STATE.Precision = p
-        precisionSlider.SetValue(p)
-        if STATE.Enabled then refreshUI() end
-    end
-end
-
-local function updateCircle(rootPos)
-    if not rootPos or not STATE.Enabled or not STATE.ShowCircle then
-        circle.Transparency = 1
-        return
-    end
-
-    local radius = getRadius()
-    circle.Size = Vector3.new(0.15, radius * 2, radius * 2)
-    circle.CFrame = CFrame.new(rootPos - Vector3.new(0, CONFIG.CircleHeight, 0))
-        * CFrame.Angles(0, 0, math.rad(90))
-
-    local ratio = math.clamp(STATE.CurrentBallSpeed / 300, 0, 1)
-    circle.Color = THEME.Accent:Lerp(THEME.Orange, ratio)
-    circle.Transparency = CONFIG.CircleTrans
-end
-
-local function checkParry(rootPos)
-    if not STATE.Enabled or not rootPos then return end
-
-    local radius = getRadius()
-    local window = getTimeWindow()
-    local balls  = getBalls()
-
-    for _, ball in ipairs(balls) do
-        local st = ballStates[ball]
-        if not st or st.speed < 1 then continue end
-
-        local offset     = ball.Position - rootPos
-        local horizontal = Vector3.new(offset.X, 0, offset.Z).Magnitude
-
-        if horizontal > radius * 1.2 then
-            parried[ball] = nil
+        if dist > cfg.maxDist then
+            local old = obj:FindFirstChild("NPCHighlight")
+            if old then old:Destroy() end
             continue
         end
 
-        if horizontal > radius then continue end
-        if parried[ball] then continue end
+        local hum = obj:FindFirstChildOfClass("Humanoid")
+        if hum then
+            if toggles.DelCorpses and hum.Health <= 0 then continue end
 
-        local toPlayer = (rootPos - ball.Position)
-        if toPlayer.Magnitude < 0.1 then continue end
-        local approaching = st.velocity:Dot(toPlayer.Unit) > 0
-        if not approaching then continue end
+            local part = obj:FindFirstChild(cfg.targetPart)
+            if hum.Health > 0 and part and not obj:FindFirstChild("REVIVE") then
+                inRange[#inRange + 1] = {model = obj, dist = dist}
+            else
+                local old = obj:FindFirstChild("NPCHighlight")
+                if old then old:Destroy() end
+            end
+        end
+    end
 
-        local eta = offset.Magnitude / st.speed
-        if eta <= window then
-            parried[ball] = true
-            fireParry()
-            break
+    table.sort(inRange, function(a, b) return a.dist < b.dist end)
+
+    for i, data in ipairs(inRange) do
+        tTargets[#tTargets + 1] = data.model
+        if i <= cfg.maxEsp then
+            applyEsp(data.model)
+        else
+            local old = data.model:FindFirstChild("NPCHighlight")
+            if old then old:Destroy() end
+        end
+    end
+    validTargets = tTargets
+end
+
+-- ===== 尸体清理循环 =====
+task.spawn(function()
+    while true do
+        if toggles.DelCorpses then
+            for _, obj in ipairs(ws:GetChildren()) do
+                if obj:IsA("Model") then
+                    local hum = obj:FindFirstChildOfClass("Humanoid")
+                    if hum and hum.Health <= 0 then
+                        obj:Destroy()
+                    end
+                end
+            end
+        end
+        task.wait(0.1)
+    end
+end)
+
+-- ===== 目标扫描循环 =====
+task.spawn(function()
+    while true do
+        refreshTargets()
+        task.wait(cfg.scanRate)
+    end
+end)
+
+-- ===== 自瞄 =====
+rs.RenderStepped:Connect(function(dt)
+    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
+
+    crossX.From = Vector2.new(center.X - 10, center.Y)
+    crossX.To = Vector2.new(center.X + 10, center.Y)
+    crossY.From = Vector2.new(center.X, center.Y - 10)
+    crossY.To = Vector2.new(center.X, center.Y + 10)
+
+    if not toggles.AimAssist then
+        crossX.Color, crossY.Color = Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255)
+        return
+    end
+
+    local bestTorso = nil
+    local shortest = cfg.fov
+    local ignore = { lplr.Character }
+
+    for _, npc in ipairs(validTargets) do
+        ignore[#ignore + 1] = npc
+    end
+
+    for _, npc in ipairs(validTargets) do
+        local torso = npc:FindFirstChild(cfg.targetPart)
+        if torso then
+            local sPos, onScreen = cam:WorldToViewportPoint(torso.Position)
+            if onScreen then
+                local dist = (Vector2.new(sPos.X, sPos.Y) - center).Magnitude
+                if dist < shortest then
+                    local obscuring = cam:GetPartsObscuringTarget({ torso.Position }, ignore)
+                    local blocked = false
+                    for _, part in ipairs(obscuring) do
+                        local parent = part.Parent
+                        local parentName = parent and parent.Name:lower() or ""
+                        local isDoor = parentName:find("wooden door") or part.Name:lower():find("door")
+                        if isDoor then continue end
+
+                        local isGui = false
+                        local guiCheck = part.Parent
+                        while guiCheck and guiCheck ~= ws do
+                            if guiCheck:IsA("GuiObject") or guiCheck:IsA("BasePlayerGui") or guiCheck:IsA("ScreenGui") then
+                                isGui = true
+                                break
+                            end
+                            guiCheck = guiCheck.Parent
+                        end
+                        if isGui then continue end
+
+                        local ancestor = part.Parent
+                        local inRoom = false
+                        while ancestor and ancestor ~= ws do
+                            local n = ancestor.Name:lower()
+                            if ancestor:IsA("Model") and (n:find("room") or n:find("start") or n:find("bossfight")) then
+                                inRoom = true
+                                break
+                            end
+                            ancestor = ancestor.Parent
+                        end
+
+                        if inRoom then
+                            blocked = true
+                            break
+                        end
+                    end
+                    if not blocked then
+                        bestTorso = torso
+                        shortest = dist
+                    end
+                end
+            end
+        end
+    end
+
+    if bestTorso then
+        crossX.Color, crossY.Color = Color3.fromRGB(255, 0, 0), Color3.fromRGB(255, 0, 0)
+        local root = bestTorso.Parent and bestTorso.Parent:FindFirstChild("HumanoidRootPart")
+        local vel = root and root.AssemblyLinearVelocity or Vector3.zero
+        local pingComp = 0.055
+        local predictedPos = bestTorso.Position + vel * pingComp
+
+        local sPos = cam:WorldToViewportPoint(predictedPos)
+        local dx = sPos.X - center.X
+        local dy = sPos.Y - center.Y
+        local dist2D = math.sqrt(dx * dx + dy * dy)
+
+        if dist2D > 0.5 then
+            local distScale = math.clamp(dist2D / 80, 0.65, 1.0)
+            local strength = cfg.aimStrength * distScale
+
+            if mousemoverel and not uis.TouchEnabled then
+                mousemoverel(dx * strength, dy * strength)
+            else
+                local lerpAlpha = math.clamp(strength * dt * 18, 0, 0.5)
+                local targetCF = CFrame.new(cam.CFrame.Position, predictedPos)
+                cam.CFrame = cam.CFrame:Lerp(targetCF, lerpAlpha)
+            end
+        end
+    else
+        crossX.Color, crossY.Color = Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255)
+    end
+end)
+
+-- ===== 碰撞箱 =====
+task.spawn(function()
+    while true do
+        for _, obj in ipairs(ws:GetChildren()) do
+            if plrs:GetPlayerFromCharacter(obj) then continue end
+            if obj:IsA("Model") then
+                local hum = obj:FindFirstChildOfClass("Humanoid")
+                local tPart = obj:FindFirstChild(hitboxCfg.part)
+
+                if tPart then
+                    if toggles.Hitboxes and hum and hum.Health > 0 then
+                        if not tPart:GetAttribute("OrigSize") then
+                            tPart:SetAttribute("OrigSize", tPart.Size)
+                            tPart:SetAttribute("OrigTrans", tPart.Transparency)
+                            tPart:SetAttribute("OrigColor", tPart.BrickColor.Name)
+                        end
+                        if tPart.Size ~= hitboxCfg.size then
+                            tPart.Size = hitboxCfg.size
+                            tPart.CanCollide = false
+                            tPart.Massless = true
+                            if hitboxCfg.show then
+                                tPart.Transparency = hitboxCfg.trans
+                                tPart.BrickColor = hitboxCfg.color
+                            end
+                        end
+                    elseif not toggles.Hitboxes then
+                        if tPart:GetAttribute("OrigSize") and tPart.Size ~= tPart:GetAttribute("OrigSize") then
+                            tPart.Size = tPart:GetAttribute("OrigSize")
+                            tPart.Transparency = tPart:GetAttribute("OrigTrans")
+                            tPart.BrickColor = BrickColor.new(tPart:GetAttribute("OrigColor"))
+                        end
+                    end
+                end
+            end
+        end
+        task.wait(hitboxCfg.refreshRate)
+    end
+end)
+
+-- ===== 全亮 =====
+lighting.Changed:Connect(function()
+    if not toggles.Fullbright then return end
+    lighting.Brightness = 2
+    lighting.ClockTime = 14
+    lighting.FogEnd = 100000
+    lighting.GlobalShadows = false
+    lighting.Ambient = Color3.fromRGB(178, 178, 178)
+    lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
+end)
+
+-- ===== AI 状态禁用 =====
+task.spawn(function()
+    local bannedStates = {
+        Enum.HumanoidStateType.Climbing,
+        Enum.HumanoidStateType.Swimming,
+        Enum.HumanoidStateType.FallingDown,
+        Enum.HumanoidStateType.Ragdoll
+    }
+    while true do
+        task.wait(2)
+        local i = 0
+        for _, obj in ipairs(ws:GetDescendants()) do
+            if obj:IsA("Humanoid") and not plrs:GetPlayerFromCharacter(obj.Parent) then
+                if obj.Health > 0 then
+                    for _, state in ipairs(bannedStates) do
+                        obj:SetStateEnabled(state, false)
+                    end
+                end
+            end
+            i += 1
+            if i % 50 == 0 then task.wait() end
+        end
+    end
+end)
+
+-- ===== 低画质 =====
+local lastLowVisuals = false
+local function applyLowVisuals(state)
+    lighting.GlobalShadows = not state
+    for _, v in ipairs(lighting:GetChildren()) do
+        if v:IsA("BlurEffect") or v:IsA("BloomEffect") or v:IsA("SunRaysEffect") then
+            v.Enabled = not state
         end
     end
 end
 
---------------------------------------------------------------------
--- 8. 主循环
---------------------------------------------------------------------
-RunService.Heartbeat:Connect(function()
-    local now = os.clock()
+rs.Heartbeat:Connect(function()
+    if toggles.LowVisuals ~= lastLowVisuals then
+        lastLowVisuals = toggles.LowVisuals
+        applyLowVisuals(toggles.LowVisuals)
+    end
+end)
 
-    updateBallStates(now)
-    applyAutoAdjust(now)
+-- ===== 实例优化 =====
+task.spawn(function()
+    while true do
+        task.wait(5)
+        if not toggles.InstanceOptimizer then continue end
+        local i = 0
+        for _, v in ipairs(ws:GetDescendants()) do
+            if v:IsA("MeshPart") or v:IsA("UnionOperation") then
+                v.RenderFidelity = Enum.RenderFidelity.Performance
+                local isDebris = not v.Anchored
+                    and v.Size.Magnitude < 4
+                    and not v.Parent:FindFirstChildOfClass("Humanoid")
+                    and not plrs:GetPlayerFromCharacter(v.Parent)
+                if isDebris then
+                    v.CollisionFidelity = Enum.CollisionFidelity.Box
+                end
+            end
+            if v:IsA("BasePart") and not v.Anchored then
+                local sz = v.Size
+                if sz.X < 1 and sz.Y < 1 and sz.Z < 1 then
+                    v.CanTouch = false
+                    v.CanQuery = false
+                end
+            end
+            i += 1
+            if i % 100 == 0 then task.wait() end
+        end
+    end
+end)
 
-    local rootPos = getRootPosition()
-    updateCircle(rootPos)
-    checkParry(rootPos)
+-- ===== 粒子限制 =====
+local cachedRates = setmetatable({}, {__mode = "k"})
+
+local function applyParticleCap(state)
+    for _, v in ipairs(ws:GetDescendants()) do
+        if v:IsA("ParticleEmitter") then
+            if state then
+                cachedRates[v] = v.Rate
+                v.Rate = 5
+            else
+                if cachedRates[v] then
+                    v.Rate = cachedRates[v]
+                    cachedRates[v] = nil
+                end
+            end
+        end
+    end
+end
+
+local lastParticleCap = false
+rs.Heartbeat:Connect(function()
+    if toggles.ParticleCap ~= lastParticleCap then
+        lastParticleCap = toggles.ParticleCap
+        applyParticleCap(toggles.ParticleCap)
+    end
+end)
+
+-- ===== 极致土豆 =====
+local cachedTextures = setmetatable({}, {__mode = "k"})
+
+local function applyUltraPotato(state)
+    for _, v in ipairs(ws:GetDescendants()) do
+        if v:IsA("Texture") or v:IsA("Decal") then
+            if state then
+                cachedTextures[v] = v.Texture
+                v.Texture = ""
+            else
+                if cachedTextures[v] then
+                    v.Texture = cachedTextures[v]
+                    cachedTextures[v] = nil
+                end
+            end
+        end
+    end
+end
+
+local lastUltraPotato = false
+rs.Heartbeat:Connect(function()
+    if toggles.UltraPotato ~= lastUltraPotato then
+        lastUltraPotato = toggles.UltraPotato
+        applyUltraPotato(toggles.UltraPotato)
+    end
+end)
+
+-- ===== 血量显示 =====
+local hpDrawings = {}
+local selfHpBg, selfHpFill, selfHpText
+
+if Drawing then
+    selfHpBg = Drawing.new("Square")
+    selfHpBg.Filled = true
+    selfHpBg.Color = Color3.fromRGB(20, 20, 20)
+    selfHpBg.Transparency = 0.4
+
+    selfHpFill = Drawing.new("Square")
+    selfHpFill.Filled = true
+
+    selfHpText = Drawing.new("Text")
+    selfHpText.Size = 14
+    selfHpText.Center = true
+    selfHpText.Outline = true
+    selfHpText.OutlineColor = Color3.fromRGB(0, 0, 0)
+end
+
+local function hpColor(ratio)
+    if ratio > 0.6 then
+        return Color3.fromRGB(60, 200, 90)
+    elseif ratio > 0.3 then
+        return Color3.fromRGB(240, 200, 60)
+    else
+        return Color3.fromRGB(230, 60, 60)
+    end
+end
+
+local function hpHideSelf()
+    if selfHpBg then selfHpBg.Visible = false end
+    if selfHpFill then selfHpFill.Visible = false end
+    if selfHpText then selfHpText.Visible = false end
+end
+
+local function hpClearAll()
+    for npc, bar in pairs(hpDrawings) do
+        bar.bg:Remove()
+        bar.fill:Remove()
+        bar.label:Remove()
+        hpDrawings[npc] = nil
+    end
+    hpHideSelf()
+end
+
+local function hpUpdate()
+    if not Drawing then return end
+
+    -- ESP 目标血条
+    local seen = {}
+    for _, npc in ipairs(validTargets) do
+        seen[npc] = true
+        local hum = npc:FindFirstChildOfClass("Humanoid")
+        local root = npc.PrimaryPart or npc:FindFirstChild("HumanoidRootPart")
+        if hum and root then
+            local headPos = root.Position + Vector3.new(0, hum.HipHeight + 2.2, 0)
+            local sp, onScreen = cam:WorldToViewportPoint(headPos)
+
+            local bar = hpDrawings[npc]
+            if onScreen then
+                if not bar then
+                    bar = {
+                        bg    = Drawing.new("Square"),
+                        fill  = Drawing.new("Square"),
+                        label = Drawing.new("Text"),
+                    }
+                    bar.bg.Filled = true
+                    bar.bg.Color = Color3.fromRGB(20, 20, 20)
+                    bar.bg.Transparency = 0.35
+                    bar.fill.Filled = true
+                    bar.label.Size = 12
+                    bar.label.Center = true
+                    bar.label.Outline = true
+                    bar.label.OutlineColor = Color3.fromRGB(0, 0, 0)
+                    hpDrawings[npc] = bar
+                end
+
+                local ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+                local barW, barH = 70, 6
+                local pos = Vector2.new(sp.X - barW / 2, sp.Y)
+
+                bar.bg.Visible = true
+                bar.bg.Position = pos
+                bar.bg.Size = Vector2.new(barW, barH)
+
+                bar.fill.Visible = true
+                bar.fill.Position = pos
+                bar.fill.Size = Vector2.new(barW * ratio, barH)
+                bar.fill.Color = hpColor(ratio)
+
+                bar.label.Visible = true
+                bar.label.Position = Vector2.new(sp.X, sp.Y - 18)
+                bar.label.Text = string.format("%d / %d", math.floor(hum.Health), math.floor(hum.MaxHealth))
+                bar.label.Color = hpColor(ratio)
+            elseif bar then
+                bar.bg.Visible = false
+                bar.fill.Visible = false
+                bar.label.Visible = false
+            end
+        end
+    end
+
+    for npc, bar in pairs(hpDrawings) do
+        if not seen[npc] then
+            bar.bg:Remove()
+            bar.fill:Remove()
+            bar.label:Remove()
+            hpDrawings[npc] = nil
+        end
+    end
+
+    -- 自身 HP HUD
+    local char = lplr.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not hum then
+        hpHideSelf()
+        return
+    end
+
+    local vp = cam.ViewportSize
+    local barW, barH = 240, 14
+    local pos = Vector2.new(vp.X / 2 - barW / 2, vp.Y - 84)
+    local ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+    local color = hpColor(ratio)
+
+    selfHpBg.Visible = true
+    selfHpBg.Position = pos
+    selfHpBg.Size = Vector2.new(barW, barH)
+
+    selfHpFill.Visible = true
+    selfHpFill.Position = pos
+    selfHpFill.Size = Vector2.new(barW * ratio, barH)
+    selfHpFill.Color = color
+
+    selfHpText.Visible = true
+    selfHpText.Position = Vector2.new(vp.X / 2, vp.Y - 106)
+    selfHpText.Text = string.format("生命  %d / %d", math.floor(hum.Health), math.floor(hum.MaxHealth))
+    selfHpText.Color = color
+end
+
+local lastHealthBars = true
+rs.RenderStepped:Connect(function()
+    if toggles.HealthBars ~= lastHealthBars then
+        lastHealthBars = toggles.HealthBars
+        if not toggles.HealthBars then
+            hpClearAll()
+            return
+        end
+    end
+    if toggles.HealthBars then
+        hpUpdate()
+    end
+end)
+
+-- ===== 无限子弹 =====
+local function isAmmoName(n)
+    n = tostring(n):lower()
+    return n:find("ammo") or n:find("bullet") or n:find("clip")
+        or n:find("mag") or n:find("round") or n:find("shot")
+        or n:find("reserve")
+end
+
+local function refillAmmo(container)
+    if not container or not container.Parent then return end
+    for _, d in ipairs(container:GetDescendants()) do
+        if d:IsA("IntValue") or d:IsA("NumberValue") or d:IsA("IntConstrainedValue") then
+            if isAmmoName(d.Name) then
+                local maxVal = d:GetAttribute("MaxAmmo") or d:GetAttribute("Max") or 999
+                if type(maxVal) ~= "number" then maxVal = 999 end
+                if d.Value < maxVal then d.Value = maxVal end
+            end
+        end
+    end
+    for _, attr in ipairs(container:GetAttributes()) do
+        if isAmmoName(attr) then
+            local cur = container:GetAttribute(attr)
+            if type(cur) == "number" and cur < 999 then
+                container:SetAttribute(attr, 999)
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while true do
+        if toggles.InfAmmo then
+            if lplr.Character then
+                for _, c in ipairs(lplr.Character:GetChildren()) do
+                    if c:IsA("Tool") then refillAmmo(c) end
+                end
+            end
+            for _, attr in ipairs(lplr:GetAttributes()) do
+                if isAmmoName(attr) then
+                    local cur = lplr:GetAttribute(attr)
+                    if type(cur) == "number" and cur < 999 then
+                        lplr:SetAttribute(attr, 999)
+                    end
+                end
+            end
+            for _, obj in ipairs(ws:GetChildren()) do
+                if obj:IsA("Tool") then refillAmmo(obj) end
+            end
+        end
+        task.wait(0.05)
+    end
+end)
+
+do
+    if getrawmetatable and hookmetamethod and newcclosure then
+        local mt = getrawmetatable(game)
+        local oldNamecall = mt.__namecall
+        setreadonly(mt, false)
+        mt.__namecall = newcclosure(function(self, ...)
+            local method = getnamecallmethod()
+            if method == "FireServer" and typeof(self) == "Instance" and self:IsA("RemoteEvent") then
+                local args = {...}
+                local hasNum = false
+                for _, v in ipairs(args) do
+                    if type(v) == "number" then hasNum = true break end
+                end
+                if toggles.InfAmmo and hasNum then
+                    local path = self.Name
+                    local p = self.Parent
+                    for _ = 1, 3 do
+                        if not p or p == ws then break end
+                        path = p.Name .. "." .. path
+                        p = p.Parent
+                    end
+                    local matched = isAmmoName(self.Name) or (self.Parent and isAmmoName(self.Parent.Name))
+                    print(string.format("[无限子弹] %s %s args=%s",
+                        matched and "命中" or "候选", path,
+                        tostring(args[1]) .. (#args > 1 and ("," .. tostring(args[2])) or "")))
+                end
+                if toggles.InfAmmo and (isAmmoName(self.Name) or (self.Parent and isAmmoName(self.Parent.Name))) then
+                    for i, v in ipairs(args) do
+                        if type(v) == "number" and v > 0 and v <= 100 then
+                            args[i] = 999
+                            break
+                        end
+                    end
+                    return oldNamecall(self, table.unpack(args))
+                end
+            end
+            return oldNamecall(self, ...)
+        end)
+        setreadonly(mt, true)
+    else
+        warn("[无限子弹] 执行器缺少 getrawmetatable / hookmetamethod / newcclosure，仅轮询覆盖生效")
+    end
+end
+
+-- ===== F1 深度清理 =====
+uis.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.F1 then
+        local cleaned = 0
+        local i = 0
+        for _, v in ipairs(ws:GetChildren()) do
+            if v:IsA("BasePart") and not v.Anchored and not plrs:GetPlayerFromCharacter(v.Parent) then
+                v:Destroy()
+                cleaned += 1
+            end
+            i += 1
+            if i % 50 == 0 then task.wait() end
+        end
+        applyParticleCap(true)
+        lastParticleCap = true
+        toggles.ParticleCap = true
+        print("深度清理完成，已移除 " .. cleaned .. " 个部件")
+    end
 end)
