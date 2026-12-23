@@ -1,4 +1,4 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 性能优化折叠(含移除尸体) + 部位切换 + 夜视(Fullbright) + 低画质 + 实例优化 + 粒子限制 + 极致土豆 + 快速交互
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -6,6 +6,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local CollectionService = game:GetService("CollectionService")
+local Lighting = game:GetService("Lighting")
 local Camera = workspace.CurrentCamera
 local LP = Players.LocalPlayer
 
@@ -15,7 +16,77 @@ local Config = {
     PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
     ShowSelfHP = true,
     ShowESPHealth = true,
+    Fullbright = false,
+    LowVisuals = false,
+    InstanceOptimizer = false,
+    ParticleCap = false,
+    UltraPotato = false,
+    DelCorpses = false,
+    FastInteract = false,
 }
+
+-- ================= 预构建哈希表 =================
+local DEAD_VALUE_MAP = { Dead = true, dead = true, Corpse = true, corpse = true, ["0"] = true }
+local DEAD_ATTR_MAP = {}
+for _, k in ipairs({"Dead","IsDead","isDead","Killed","IsKilled","DBNO","IsDBNO",
+                    "Corpse","IsCorpse","isCorpse","LifeState","lifeState","lifestate"}) do
+    DEAD_ATTR_MAP[k] = true
+end
+local ALIVE_ATTR_MAP = {}
+for _, k in ipairs({"Alive","IsAlive","isAlive","Living","IsLiving"}) do
+    ALIVE_ATTR_MAP[k] = true
+end
+local HP_ATTR_MAP = {}
+for _, k in ipairs({"Health","HP","hp","CurHealth","CurrentHealth"}) do
+    HP_ATTR_MAP[k] = true
+end
+local DEAD_TAG_MAP = {}
+for _, t in ipairs({"Dead","Corpse","Ragdoll","Killed","DBNO","Dying"}) do
+    DEAD_TAG_MAP[t] = true
+end
+
+-- ================= 弱表缓存 =================
+local entityRefs = setmetatable({}, {__mode = "k"})
+local aliveCache = setmetatable({}, {__mode = "k"})
+local playerCharCache = setmetatable({}, {__mode = "k"})
+local teamIdCache = setmetatable({}, {__mode = "k"})
+local espRefs = setmetatable({}, {__mode = "k"})
+local boundDeath = setmetatable({}, {__mode = "k"})
+local Whitelist = setmetatable({}, {__mode = "k"})
+
+local Connections = {}
+local function addConnection(c) table.insert(Connections, c) end
+local isUnloaded, ButtonRegistry, NPCCache = false, {}, {}
+
+addConnection(workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    if workspace.CurrentCamera then Camera = workspace.CurrentCamera end
+end))
+
+-- ================= 实体部件引用缓存 =================
+local function getRefs(model)
+    local r = entityRefs[model]
+    if r and r.hum and r.hum.Parent then
+        return r
+    end
+    r = {
+        head = model:FindFirstChild("Head"),
+        upperTorso = model:FindFirstChild("UpperTorso"),
+        torso = model:FindFirstChild("Torso"),
+        hrp = model:FindFirstChild("HumanoidRootPart"),
+        hum = model:FindFirstChildOfClass("Humanoid"),
+    }
+    entityRefs[model] = r
+    return r
+end
+
+local function getPlayerFromChar(model)
+    if not model then return nil end
+    local c = playerCharCache[model]
+    if c ~= nil then return c or nil end
+    local p = Players:GetPlayerFromCharacter(model)
+    playerCharCache[model] = p or false
+    return p
+end
 
 -- ================= 队伍系统 Adapter =================
 local function asPlayer(inst)
@@ -32,11 +103,10 @@ local TeamAdapters = {
         return nil
     end,
     function(inst)
-        local candidates = {}
         local p = asPlayer(inst)
+        local candidates = { inst }
         if p then table.insert(candidates, p) end
         if p and p.Character then table.insert(candidates, p.Character) end
-        table.insert(candidates, inst)
         for _, obj in ipairs(candidates) do
             for _, key in ipairs({"TeamId","TeamID","teamId","Team","team"}) do
                 local v = obj:GetAttribute(key)
@@ -46,11 +116,10 @@ local TeamAdapters = {
         return nil
     end,
     function(inst)
-        local candidates = {}
         local p = asPlayer(inst)
+        local candidates = { inst }
         if p then table.insert(candidates, p) end
         if p and p.Character then table.insert(candidates, p.Character) end
-        table.insert(candidates, inst)
         for _, obj in ipairs(candidates) do
             for _, tag in ipairs(CollectionService:GetTags(obj)) do
                 local id = tag:match("^[Tt]eam[:%_%-](.+)$")
@@ -70,57 +139,80 @@ local function getTeamId(inst)
     return nil
 end
 
+local function getTeamIdCached(inst)
+    local now = os.clock()
+    local c = teamIdCache[inst]
+    if c and now - c.time < 1.0 then return c.id end
+    local id = getTeamId(inst)
+    teamIdCache[inst] = { time = now, id = id }
+    return id
+end
+
 local function isTeammate(inst)
-    local myId = getTeamId(LP)
+    local myId = getTeamIdCached(LP)
     if not myId then return false end
-    local targetId = getTeamId(inst)
+    local targetId = getTeamIdCached(inst)
     return targetId ~= nil and targetId == myId
 end
 
 -- ================= 存活判定 =================
-local function isEntityAlive(model)
-    if not model or not model.Parent then return false end
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then return false end
-
-    local ok, state = pcall(function() return hum:GetState() end)
+local function checkAliveSlow(model, hum)
+    local ok, state = pcall(hum.GetState, hum)
     if ok and state == Enum.HumanoidStateType.Dead then return false end
 
-    local attrs = {model, hum}
-    local hrp = model:FindFirstChild("HumanoidRootPart")
-    if hrp then table.insert(attrs, hrp) end
-
-    for _, obj in ipairs(attrs) do
-        for _, k in ipairs({"Dead","IsDead","isDead","Killed","IsKilled","DBNO"}) do
-            if obj:GetAttribute(k) == true then return false end
+    local attrs = model:GetAttributes()
+    for k, v in pairs(attrs) do
+        if DEAD_ATTR_MAP[k] then
+            if v == true or (type(v) == "string" and DEAD_VALUE_MAP[v]) then return false end
+        elseif ALIVE_ATTR_MAP[k] then
+            if v == false then return false end
+        elseif HP_ATTR_MAP[k] then
+            if type(v) == "number" and v <= 0 then return false end
         end
-        for _, k in ipairs({"Alive","IsAlive","isAlive"}) do
-            if obj:GetAttribute(k) == false then return false end
-        end
-        for _, k in ipairs({"Health","HP","hp"}) do
-            local v = obj:GetAttribute(k)
+    end
+    attrs = hum:GetAttributes()
+    for k, v in pairs(attrs) do
+        if DEAD_ATTR_MAP[k] then
+            if v == true or (type(v) == "string" and DEAD_VALUE_MAP[v]) then return false end
+        elseif ALIVE_ATTR_MAP[k] then
+            if v == false then return false end
+        elseif HP_ATTR_MAP[k] then
             if type(v) == "number" and v <= 0 then return false end
         end
     end
 
-    for _, tag in ipairs({"Dead","Corpse","Ragdoll","Killed"}) do
-        if CollectionService:HasTag(model, tag) then return false end
+    local tags = CollectionService:GetTags(model)
+    for i = 1, #tags do
+        if DEAD_TAG_MAP[tags[i]] then return false end
     end
     return true
 end
 
--- ================= 白名单 =================
-local Whitelist = setmetatable({}, {__mode = "k"})
+local function isEntityAlive(model)
+    if not model or not model.Parent then return false end
+    local refs = getRefs(model)
+    local hum = refs.hum
+    if not hum then return false end
+    if hum.Health <= 0 then
+        aliveCache[model] = nil
+        return false
+    end
+    local cache = aliveCache[model]
+    local now = os.clock()
+    if cache and now - cache.time < 0.15 then return cache.result end
+    local result = checkAliveSlow(model, hum)
+    aliveCache[model] = { time = now, result = result }
+    return result
+end
 
+-- ================= 白名单 =================
 local function resolveEntity(inst)
     if not inst or typeof(inst) ~= "Instance" then return nil end
     if inst:IsA("Player") then return inst end
-    if inst:IsA("Model") then
-        return Players:GetPlayerFromCharacter(inst) or inst
-    end
+    if inst:IsA("Model") then return getPlayerFromChar(inst) or inst end
     if inst:IsA("BasePart") then
         local model = inst:FindFirstAncestorOfClass("Model")
-        if model then return Players:GetPlayerFromCharacter(model) or model end
+        if model then return getPlayerFromChar(model) or model end
     end
     return nil
 end
@@ -139,9 +231,264 @@ local function isWhitelisted(inst)
     return ent ~= nil and Whitelist[ent] == true
 end
 
-local Connections = {}
-local function addConnection(c) table.insert(Connections, c) end
-local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+-- ================= GlobalShadows 统一管理 =================
+local globalShadowsOrig = nil
+
+local function syncGlobalShadows()
+    if Config.Fullbright or Config.LowVisuals then
+        if globalShadowsOrig == nil then
+            globalShadowsOrig = Lighting.GlobalShadows
+        end
+        Lighting.GlobalShadows = false
+    elseif globalShadowsOrig ~= nil then
+        Lighting.GlobalShadows = globalShadowsOrig
+        globalShadowsOrig = nil
+    end
+end
+
+-- ================= 夜视 (Fullbright) =================
+local fullbrightOrig = nil
+
+local function applyFullbright()
+    if fullbrightOrig then return end
+    fullbrightOrig = {
+        Brightness = Lighting.Brightness,
+        ClockTime = Lighting.ClockTime,
+        FogEnd = Lighting.FogEnd,
+        Ambient = Lighting.Ambient,
+        OutdoorAmbient = Lighting.OutdoorAmbient,
+    }
+    pcall(function()
+        Lighting.Brightness = 2
+        Lighting.ClockTime = 14
+        Lighting.FogEnd = 100000
+        Lighting.Ambient = Color3.fromRGB(178, 178, 178)
+        Lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
+    end)
+    syncGlobalShadows()
+end
+
+local function removeFullbright()
+    if not fullbrightOrig then return end
+    for k, v in pairs(fullbrightOrig) do
+        pcall(function() Lighting[k] = v end)
+    end
+    fullbrightOrig = nil
+    syncGlobalShadows()
+end
+
+-- ================= 低画质 (LowVisuals) =================
+local lowVisualsOrig = nil
+
+local function applyLowVisuals()
+    if lowVisualsOrig then return end
+    lowVisualsOrig = { effects = {} }
+    for _, v in ipairs(Lighting:GetChildren()) do
+        if v:IsA("BlurEffect") or v:IsA("BloomEffect") or v:IsA("SunRaysEffect") then
+            lowVisualsOrig.effects[v] = v.Enabled
+            pcall(function() v.Enabled = false end)
+        end
+    end
+    syncGlobalShadows()
+end
+
+local function removeLowVisuals()
+    if not lowVisualsOrig then return end
+    for v, enabled in pairs(lowVisualsOrig.effects) do
+        if v and v.Parent then
+            pcall(function() v.Enabled = enabled end)
+        end
+    end
+    lowVisualsOrig = nil
+    syncGlobalShadows()
+end
+
+-- ================= 实例优化 (InstanceOptimizer) =================
+local optCache = setmetatable({}, {__mode = "k"})
+
+local function optimizeInstance(v)
+    if optCache[v] then return end
+    local parent = v.Parent
+    if parent and getPlayerFromChar(parent) then return end
+
+    local isMesh = v:IsA("MeshPart") or v:IsA("UnionOperation")
+    optCache[v] = {
+        RenderFidelity = isMesh and v.RenderFidelity or nil,
+        CollisionFidelity = isMesh and v.CollisionFidelity or nil,
+        CanTouch = v.CanTouch,
+        CanQuery = v.CanQuery,
+    }
+    if isMesh then
+        pcall(function() v.RenderFidelity = Enum.RenderFidelity.Performance end)
+        local isDebris = not v.Anchored
+            and v.Size.Magnitude < 4
+            and parent ~= nil
+            and not parent:FindFirstChildOfClass("Humanoid")
+            and not getPlayerFromChar(parent)
+        if isDebris then
+            pcall(function() v.CollisionFidelity = Enum.CollisionFidelity.Box end)
+        end
+    end
+    if not v.Anchored then
+        local sz = v.Size
+        if sz.X < 1 and sz.Y < 1 and sz.Z < 1 then
+            pcall(function()
+                v.CanTouch = false
+                v.CanQuery = false
+            end)
+        end
+    end
+end
+
+local function restoreInstanceOptimizer()
+    for v, orig in pairs(optCache) do
+        if v and v.Parent then
+            pcall(function()
+                if orig.RenderFidelity then v.RenderFidelity = orig.RenderFidelity end
+                if orig.CollisionFidelity then v.CollisionFidelity = orig.CollisionFidelity end
+                if orig.CanTouch ~= nil then v.CanTouch = orig.CanTouch end
+                if orig.CanQuery ~= nil then v.CanQuery = orig.CanQuery end
+            end)
+        end
+    end
+    optCache = setmetatable({}, {__mode = "k"})
+end
+
+local function applyInstanceOptimizerPass()
+    for _, v in ipairs(workspace:GetDescendants()) do
+        if v:IsA("MeshPart") or v:IsA("UnionOperation") or v:IsA("BasePart") then
+            optimizeInstance(v)
+        end
+    end
+end
+
+-- ================= 粒子限制 (ParticleCap) =================
+local cachedParticleRates = setmetatable({}, {__mode = "k"})
+
+local function applyParticleCapToInstance(v)
+    if v:IsA("ParticleEmitter") then
+        if not cachedParticleRates[v] then
+            cachedParticleRates[v] = v.Rate
+        end
+        pcall(function() v.Rate = 5 end)
+    end
+end
+
+local function applyParticleCapPass()
+    for _, v in ipairs(workspace:GetDescendants()) do
+        applyParticleCapToInstance(v)
+    end
+end
+
+local function restoreParticleCap()
+    for v, rate in pairs(cachedParticleRates) do
+        if v and v.Parent then
+            pcall(function() v.Rate = rate end)
+        end
+    end
+    cachedParticleRates = setmetatable({}, {__mode = "k"})
+end
+
+-- ================= 极致土豆 (UltraPotato) =================
+local cachedTextures = setmetatable({}, {__mode = "k"})
+
+local function applyUltraPotatoToInstance(v)
+    if v:IsA("Texture") or v:IsA("Decal") then
+        if not cachedTextures[v] then
+            cachedTextures[v] = v.Texture
+        end
+        pcall(function() v.Texture = "" end)
+    end
+end
+
+local function applyUltraPotatoPass()
+    for _, v in ipairs(workspace:GetDescendants()) do
+        applyUltraPotatoToInstance(v)
+    end
+end
+
+local function restoreUltraPotato()
+    for v, tex in pairs(cachedTextures) do
+        if v and v.Parent then
+            pcall(function() v.Texture = tex end)
+        end
+    end
+    cachedTextures = setmetatable({}, {__mode = "k"})
+end
+
+-- ================= 移除尸体 (DelCorpses) =================
+local function cleanupCorpses()
+    for _, obj in ipairs(workspace:GetChildren()) do
+        if obj:IsA("Model") then
+            if obj ~= LP.Character and not getPlayerFromChar(obj) then
+                local hum = obj:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health <= 0 then
+                    pcall(function() obj:Destroy() end)
+                end
+            end
+        end
+    end
+end
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.3)
+        if Config.DelCorpses then
+            cleanupCorpses()
+        end
+    end
+end)
+
+-- ================= 快速交互 =================
+local promptBackup = setmetatable({}, {__mode = "k"})
+
+local function setupPrompt(p)
+    if promptBackup[p] == nil then
+        promptBackup[p] = {
+            HoldDuration = p.HoldDuration,
+            RequiresLineOfSight = p.RequiresLineOfSight,
+        }
+    end
+    pcall(function() p.HoldDuration = 0 end)
+    pcall(function() p.RequiresLineOfSight = false end)
+end
+
+local function restorePrompt(p)
+    local b = promptBackup[p]
+    if b then
+        pcall(function()
+            p.HoldDuration = b.HoldDuration
+            p.RequiresLineOfSight = b.RequiresLineOfSight
+        end)
+        promptBackup[p] = nil
+    end
+end
+
+local function applyFastInteract()
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then setupPrompt(d) end
+    end
+end
+
+local function removeFastInteract()
+    for p in pairs(promptBackup) do restorePrompt(p) end
+    promptBackup = setmetatable({}, {__mode = "k"})
+end
+
+addConnection(workspace.DescendantAdded:Connect(function(d)
+    if Config.ParticleCap then applyParticleCapToInstance(d) end
+    if Config.UltraPotato then applyUltraPotatoToInstance(d) end
+    if Config.FastInteract and d:IsA("ProximityPrompt") then setupPrompt(d) end
+end))
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(5)
+        if Config.InstanceOptimizer then
+            applyInstanceOptimizerPass()
+        end
+    end
+end)
 
 -- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
@@ -241,15 +588,30 @@ SelfHPFill.ZIndex = 42
 SelfHPFill.Parent = SelfHPBg
 Instance.new("UICorner", SelfHPFill).CornerRadius = UDim.new(1, 0)
 
+local lpChar = LP.Character
+local lpHum = lpChar and lpChar:FindFirstChildOfClass("Humanoid")
+
+addConnection(LP.CharacterAdded:Connect(function(char)
+    lpChar = char
+    lpHum = char:FindFirstChildOfClass("Humanoid")
+    if not lpHum then
+        task.spawn(function()
+            lpHum = char:WaitForChild("Humanoid", 5)
+        end)
+    end
+end))
+
 task.spawn(function()
     while not isUnloaded do
         task.wait(0.1)
         if SelfHPFrame.Visible then
-            local char = LP.Character
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
-            if hum then
-                local maxHP = math.max(hum.MaxHealth, 1)
-                local hp = math.clamp(hum.Health, 0, maxHP)
+            if not lpHum or not lpHum.Parent then
+                lpChar = LP.Character
+                lpHum = lpChar and lpChar:FindFirstChildOfClass("Humanoid")
+            end
+            if lpHum then
+                local maxHP = math.max(lpHum.MaxHealth, 1)
+                local hp = math.clamp(lpHum.Health, 0, maxHP)
                 local ratio = hp / maxHP
                 SelfHPFill.Size = UDim2.new(ratio, 0, 1, 0)
                 SelfHPLabel.Text = string.format("HP: %d / %d", math.floor(hp), math.floor(maxHP))
@@ -329,7 +691,6 @@ local UIListLayout = Instance.new("UIListLayout", MainScroll)
 UIListLayout.Padding = UDim.new(0, 8)
 UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 
--- 缩小开关：Panel 右侧外侧 4px，顶部与 Panel 顶部齐平
 local MinBtn = Instance.new("TextButton", Panel)
 MinBtn.Size = UDim2.new(0, 30, 0, 30)
 MinBtn.AnchorPoint = Vector2.new(0, 0)
@@ -492,54 +853,68 @@ local function createToggle(labelText, initialValue, callback, parentOverride)
     Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
 
     local state = initialValue
-    registerButton(toggleBtn, function()
-        state = not state
+    local function setState(newState)
+        newState = newState and true or false
+        if state == newState then return end
+        state = newState
         local ti = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
         TweenService:Create(toggleBtn, ti, {BackgroundColor3 = state and Color3.fromRGB(0, 170, 0) or Color3.fromRGB(60, 60, 60)}):Play()
         TweenService:Create(knob, ti, {Position = state and UDim2.new(0, 22, 0, 2) or UDim2.new(0, 2, 0, 2)}):Play()
         callback(state)
+    end
+
+    registerButton(toggleBtn, function()
+        setState(not state)
     end)
+    return setState
+end
+
+-- ================= 折叠组通用构造 =================
+local function createGroup(titleText)
+    local header = Instance.new("TextButton")
+    header.Size = UDim2.new(1, 0, 0, 28)
+    header.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+    header.Text = "▼  " .. titleText
+    header.TextColor3 = Color3.fromRGB(230, 230, 230)
+    header.TextSize = 13
+    header.Font = Enum.Font.GothamBold
+    header.TextXAlignment = Enum.TextXAlignment.Left
+    header.AutoButtonColor = false
+    header.LayoutOrder = getNewOrder()
+    header.Parent = MainScroll
+    Instance.new("UICorner", header).CornerRadius = UDim.new(0, 6)
+
+    local body = Instance.new("Frame")
+    body.Size = UDim2.new(1, 0, 0, 0)
+    body.AutomaticSize = Enum.AutomaticSize.Y
+    body.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+    body.BorderSizePixel = 0
+    body.LayoutOrder = getNewOrder()
+    body.Parent = MainScroll
+    Instance.new("UICorner", body).CornerRadius = UDim.new(0, 6)
+
+    local bodyLayout = Instance.new("UIListLayout", body)
+    bodyLayout.Padding = UDim.new(0, 6)
+    bodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+    local bodyPadding = Instance.new("UIPadding", body)
+    bodyPadding.PaddingTop = UDim.new(0, 8)
+    bodyPadding.PaddingBottom = UDim.new(0, 8)
+    bodyPadding.PaddingLeft = UDim.new(0, 8)
+    bodyPadding.PaddingRight = UDim.new(0, 8)
+
+    local expanded = true
+    registerButton(header, function()
+        expanded = not expanded
+        body.Visible = expanded
+        header.Text = (expanded and "▼  " or "▶  ") .. titleText
+    end)
+
+    return body
 end
 
 -- ================= 透视类折叠组 =================
-local ESPGroupHeader = Instance.new("TextButton")
-ESPGroupHeader.Size = UDim2.new(1, 0, 0, 28)
-ESPGroupHeader.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
-ESPGroupHeader.Text = "▼  透视类"
-ESPGroupHeader.TextColor3 = Color3.fromRGB(230, 230, 230)
-ESPGroupHeader.TextSize = 13
-ESPGroupHeader.Font = Enum.Font.GothamBold
-ESPGroupHeader.TextXAlignment = Enum.TextXAlignment.Left
-ESPGroupHeader.AutoButtonColor = false
-ESPGroupHeader.LayoutOrder = getNewOrder()
-ESPGroupHeader.Parent = MainScroll
-Instance.new("UICorner", ESPGroupHeader).CornerRadius = UDim.new(0, 6)
-
-local ESPGroupBody = Instance.new("Frame")
-ESPGroupBody.Size = UDim2.new(1, 0, 0, 0)
-ESPGroupBody.AutomaticSize = Enum.AutomaticSize.Y
-ESPGroupBody.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-ESPGroupBody.BorderSizePixel = 0
-ESPGroupBody.LayoutOrder = getNewOrder()
-ESPGroupBody.Parent = MainScroll
-Instance.new("UICorner", ESPGroupBody).CornerRadius = UDim.new(0, 6)
-
-local ESPGroupBodyLayout = Instance.new("UIListLayout", ESPGroupBody)
-ESPGroupBodyLayout.Padding = UDim.new(0, 6)
-ESPGroupBodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
-
-local ESPGroupBodyPadding = Instance.new("UIPadding", ESPGroupBody)
-ESPGroupBodyPadding.PaddingTop = UDim.new(0, 8)
-ESPGroupBodyPadding.PaddingBottom = UDim.new(0, 8)
-ESPGroupBodyPadding.PaddingLeft = UDim.new(0, 8)
-ESPGroupBodyPadding.PaddingRight = UDim.new(0, 8)
-
-local espGroupExpanded = true
-registerButton(ESPGroupHeader, function()
-    espGroupExpanded = not espGroupExpanded
-    ESPGroupBody.Visible = espGroupExpanded
-    ESPGroupHeader.Text = espGroupExpanded and "▼  透视类" or "▶  透视类"
-end)
+local ESPGroupBody = createGroup("透视类")
 
 createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
 createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
@@ -554,6 +929,55 @@ end)
 createToggle("显示自身血量", Config.ShowSelfHP, function(v)
     Config.ShowSelfHP = v
     SelfHPFrame.Visible = v
+end)
+
+createToggle("夜视", Config.Fullbright, function(v)
+    Config.Fullbright = v
+    if v then applyFullbright() else removeFullbright() end
+end)
+
+-- ================= 性能优化折叠组 =================
+local PerfGroupBody = createGroup("性能优化")
+
+createToggle("低画质", Config.LowVisuals, function(v)
+    Config.LowVisuals = v
+    if v then applyLowVisuals() else removeLowVisuals() end
+end, PerfGroupBody)
+
+createToggle("实例优化", Config.InstanceOptimizer, function(v)
+    Config.InstanceOptimizer = v
+    if v then
+        applyInstanceOptimizerPass()
+    else
+        restoreInstanceOptimizer()
+    end
+end, PerfGroupBody)
+
+createToggle("粒子限制", Config.ParticleCap, function(v)
+    Config.ParticleCap = v
+    if v then
+        applyParticleCapPass()
+    else
+        restoreParticleCap()
+    end
+end, PerfGroupBody)
+
+createToggle("极致土豆", Config.UltraPotato, function(v)
+    Config.UltraPotato = v
+    if v then
+        applyUltraPotatoPass()
+    else
+        restoreUltraPotato()
+    end
+end, PerfGroupBody)
+
+createToggle("移除尸体", Config.DelCorpses, function(v)
+    Config.DelCorpses = v
+end, PerfGroupBody)
+
+createToggle("快速交互", Config.FastInteract, function(v)
+    Config.FastInteract = v
+    if v then applyFastInteract() else removeFastInteract() end
 end)
 
 local AimPartBtn = Instance.new("TextButton")
@@ -571,20 +995,43 @@ registerButton(AimPartBtn, function()
     AimPartBtn.Text = "瞄准部位: " .. (Config.AimPart == "Head" and "头" or "胸")
 end)
 
--- ================= R6/R15 Part 解析 =================
-local function resolveAimPart(model)
-    if not model then return nil end
+-- ================= 部位解析 =================
+local function resolveAimPartFromRefs(refs)
     if Config.AimPart == "Chest" then
-        return model:FindFirstChild("UpperTorso")
-            or model:FindFirstChild("Torso")
-            or model:FindFirstChild("HumanoidRootPart")
-            or model:FindFirstChild("Head")
+        local p = refs.upperTorso
+        if p and p.Parent then return p end
+        p = refs.torso
+        if p and p.Parent then return p end
+        p = refs.hrp
+        if p and p.Parent then return p end
+        p = refs.head
+        if p and p.Parent then return p end
     else
-        return model:FindFirstChild("Head")
-            or model:FindFirstChild("UpperTorso")
-            or model:FindFirstChild("Torso")
-            or model:FindFirstChild("HumanoidRootPart")
+        local p = refs.head
+        if p and p.Parent then return p end
+        p = refs.upperTorso
+        if p and p.Parent then return p end
+        p = refs.torso
+        if p and p.Parent then return p end
+        p = refs.hrp
+        if p and p.Parent then return p end
     end
+    return nil
+end
+
+-- ================= 统一过滤 =================
+local function passesBasicFilter(model)
+    if not isEntityAlive(model) then return false end
+    local p = getPlayerFromChar(model)
+    if p == LP then return false end
+    if Config.TeamCheck and isTeammate(model) then return false end
+    return true
+end
+
+local function passesAimFilter(model)
+    if not passesBasicFilter(model) then return false end
+    if isWhitelisted(model) then return false end
+    return true
 end
 
 -- ================= FOV 控件 =================
@@ -814,24 +1261,22 @@ local function getTargetOnCrosshairIgnoreWalls()
     local fallbackInst, fallbackDist = nil, Config.FOV
 
     local function checkModel(model)
-        if not isEntityAlive(model) then return end
-        local p = Players:GetPlayerFromCharacter(model)
-        if p == LP then return end
-        if Config.TeamCheck and isTeammate(model) then return end
-        local part = resolveAimPart(model)
+        if not passesBasicFilter(model) then return end
+        local refs = getRefs(model)
+        local part = resolveAimPartFromRefs(refs)
         if not part then return end
         local direction = (part.Position - camPos).Unit
         local dot = direction:Dot(lookVector)
         if dot > bestDot then
             bestDot = dot
-            bestInst = p or model
+            bestInst = getPlayerFromChar(model) or model
         end
         local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
         if onScreen then
             local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
             if d < fallbackDist then
                 fallbackDist = d
-                fallbackInst = p or model
+                fallbackInst = getPlayerFromChar(model) or model
             end
         end
     end
@@ -878,27 +1323,23 @@ task.spawn(function()
     end
 end)
 
--- ================= 卸载 & ESP 清理 =================
-local function cleanupESPHealth()
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-            d:Destroy()
-        end
+-- ================= ESP 清理 =================
+local function removeESP(model)
+    if not model then return end
+    local er = espRefs[model]
+    if er then
+        if er.hl and er.hl.Parent then er.hl:Destroy() end
+        if er.billboard and er.billboard.Parent then er.billboard:Destroy() end
+        espRefs[model] = nil
     end
 end
 
-local function removeESP(model)
-    if not model then return end
-    if activeHighlights[model] then
-        if activeHighlights[model].Parent then activeHighlights[model]:Destroy() end
-        activeHighlights[model] = nil
-    end
-    local hl = model:FindFirstChild("BrutalESP")
-    if hl then hl:Destroy() end
-    for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-            d:Destroy()
-        end
+local function cleanupESPHealth()
+    for _, er in pairs(espRefs) do
+        if er.billboard and er.billboard.Parent then er.billboard:Destroy() end
+        er.billboard = nil
+        er.fill = nil
+        er.text = nil
     end
 end
 
@@ -916,11 +1357,27 @@ local function UnloadAim()
     isUnloaded = true
     Config.Enabled = false
     Config.ESP = false
+    Config.DelCorpses = false
     pcall(function() RunService:UnbindFromRenderStep("AimAssistAim") end)
-    for model in pairs(activeHighlights) do removeESP(model) end
-    activeHighlights = {}
-    cleanupESPHealth()
-    for _, conn in pairs(Connections) do pcall(function() conn:Disconnect() end) end
+
+    for model, er in pairs(espRefs) do
+        if er.hl and er.hl.Parent then er.hl:Destroy() end
+        if er.billboard and er.billboard.Parent then er.billboard:Destroy() end
+    end
+    espRefs = setmetatable({}, {__mode = "k"})
+
+    Config.Fullbright = false
+    Config.LowVisuals = false
+    removeFullbright()
+    removeLowVisuals()
+    syncGlobalShadows()
+
+    restoreInstanceOptimizer()
+    restoreParticleCap()
+    restoreUltraPotato()
+    removeFastInteract()
+
+    for _, conn in ipairs(Connections) do pcall(function() conn:Disconnect() end) end
     Connections = {}
     for k in pairs(Whitelist) do Whitelist[k] = nil end
     if ScreenGui and ScreenGui.Parent then ScreenGui:Destroy() end
@@ -930,58 +1387,82 @@ end
 registerButton(UnloadBtn, UnloadAim)
 getgenv().UnloadAim = UnloadAim
 
--- ================= NPC 扫描 =================
+-- ================= NPC 增量扫描 =================
+local npcSet = setmetatable({}, {__mode = "k"})
+
+local function tryAddNPC(model)
+    if not model:IsA("Model") then return end
+    if model == LP.Character then return end
+    if getPlayerFromChar(model) then return end
+    if not model:FindFirstChildOfClass("Humanoid") then return end
+    local anc = model:FindFirstAncestorOfClass("Model")
+    while anc do
+        if anc:FindFirstChildOfClass("Humanoid") then return end
+        anc = anc:FindFirstAncestorOfClass("Model")
+    end
+    npcSet[model] = true
+end
+
+for _, d in ipairs(workspace:GetDescendants()) do tryAddNPC(d) end
+addConnection(workspace.DescendantAdded:Connect(tryAddNPC))
+
 task.spawn(function()
     while not isUnloaded do
+        task.wait(0.5)
         local newCache = {}
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj:IsA("Model") and obj ~= LP.Character then
-                if isEntityAlive(obj) and not Players:GetPlayerFromCharacter(obj) then
-                    local ancestorModel = obj:FindFirstAncestorOfClass("Model")
-                    local nested = false
-                    while ancestorModel do
-                        if ancestorModel:FindFirstChildOfClass("Humanoid") then
-                            nested = true
-                            break
-                        end
-                        ancestorModel = ancestorModel:FindFirstAncestorOfClass("Model")
-                    end
-                    if not nested then
-                        table.insert(newCache, obj)
-                    end
-                end
+        for m in pairs(npcSet) do
+            if m.Parent and isEntityAlive(m) then
+                table.insert(newCache, m)
+            else
+                npcSet[m] = nil
             end
         end
         NPCCache = newCache
-        task.wait(0.5)
     end
 end)
 
--- ================= ESP =================
-local function applyESPHealth(model, isWhite)
-    if not Config.ShowESPHealth then return end
-    if not isEntityAlive(model) then return end
-    local head = model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
-    local hum = model:FindFirstChildOfClass("Humanoid")
-    if not (head and hum) then return end
+-- ================= 死亡事件驱动清理 =================
+local function bindDeathCleanup(model, hum)
+    if boundDeath[model] == hum then return end
+    boundDeath[model] = hum
+    local diedConn = hum.Died:Connect(function()
+        task.defer(function()
+            removeESP(model)
+        end)
+    end)
+    local ancConn = model.AncestryChanged:Connect(function(_, parent)
+        if not parent then
+            task.defer(function() removeESP(model) end)
+        end
+    end)
+    addConnection(diedConn)
+    addConnection(ancConn)
+end
 
-    local billboard = head:FindFirstChild("BrutalESPHealth")
-    if not billboard then
-        billboard = Instance.new("BillboardGui")
-        billboard.Name = "BrutalESPHealth"
-        billboard.Size = UDim2.new(0, 80, 0, 14)
-        billboard.StudsOffset = Vector3.new(0, 2.2, 0)
-        billboard.AlwaysOnTop = true
-        billboard.Adornee = head
-        billboard.MaxDistance = math.huge
-        billboard.Parent = head
+-- ================= ESP =================
+local function applyESPHealth(model, isWhite, refs, er)
+    local head = refs.head or refs.hrp
+    local hum = refs.hum
+    if not head or not head.Parent or not hum then return end
+
+    local bb = er.billboard
+    if not bb or not bb.Parent then
+        bb = Instance.new("BillboardGui")
+        bb.Name = "BrutalESPHealth"
+        bb.Size = UDim2.new(0, 80, 0, 14)
+        bb.StudsOffset = Vector3.new(0, 2.2, 0)
+        bb.AlwaysOnTop = true
+        bb.Adornee = head
+        bb.MaxDistance = math.huge
+        bb.Parent = head
+        er.billboard = bb
 
         local bg = Instance.new("Frame")
         bg.Name = "Bg"
         bg.Size = UDim2.new(1, 0, 0, 8)
         bg.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
         bg.BorderSizePixel = 0
-        bg.Parent = billboard
+        bg.Parent = bb
         Instance.new("UICorner", bg).CornerRadius = UDim.new(1, 0)
         local stroke = Instance.new("UIStroke", bg)
         stroke.Color = Color3.fromRGB(0, 0, 0)
@@ -994,6 +1475,7 @@ local function applyESPHealth(model, isWhite)
         fill.BorderSizePixel = 0
         fill.Parent = bg
         Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+        er.fill = fill
 
         local text = Instance.new("TextLabel")
         text.Name = "HPText"
@@ -1005,13 +1487,18 @@ local function applyESPHealth(model, isWhite)
         text.TextStrokeColor3 = Color3.new(0, 0, 0)
         text.Font = Enum.Font.GothamBold
         text.TextSize = 11
-        text.Parent = billboard
+        text.Parent = bb
+        er.text = text
     end
 
-    local bg = billboard:FindFirstChild("Bg")
-    local fill = bg and bg:FindFirstChild("Fill")
-    local text = billboard:FindFirstChild("HPText")
-    if not (bg and fill and text) then return end
+    local fill = er.fill
+    local text = er.text
+    if not fill or not fill.Parent or not text or not text.Parent then
+        er.billboard = nil
+        er.fill = nil
+        er.text = nil
+        return
+    end
 
     local maxHP = math.max(hum.MaxHealth, 1)
     local hp = math.clamp(hum.Health, 0, maxHP)
@@ -1021,7 +1508,7 @@ local function applyESPHealth(model, isWhite)
     if isWhite or (Config.TeamCheck and isTeammate(model)) then
         fill.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
     else
-        local p = Players:GetPlayerFromCharacter(model)
+        local p = getPlayerFromChar(model)
         if p then
             fill.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
         else
@@ -1033,28 +1520,34 @@ local function applyESPHealth(model, isWhite)
 end
 
 local function applyESP(model, isWhite)
-    if not model or not model.Parent then
-        removeESP(model)
-        return
+    if not model or not model.Parent then removeESP(model); return end
+    local refs = getRefs(model)
+    local hum = refs.hum
+    if not hum or hum.Health <= 0 then removeESP(model); return end
+
+    bindDeathCleanup(model, hum)
+
+    local er = espRefs[model]
+    if not er then
+        er = {}
+        espRefs[model] = er
     end
-    if not isEntityAlive(model) then
-        removeESP(model)
-        return
-    end
-    local hl = model:FindFirstChild("BrutalESP")
-    if not hl then
+
+    local hl = er.hl
+    if not hl or not hl.Parent then
         hl = Instance.new("Highlight")
         hl.Name = "BrutalESP"
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         hl.Parent = model
-        activeHighlights[model] = hl
+        er.hl = hl
     end
+
     local isTeam = Config.TeamCheck and isTeammate(model)
     if isWhite or isTeam then
         hl.FillColor = Color3.fromRGB(0, 255, 0)
         hl.OutlineColor = Color3.fromRGB(0, 255, 0)
     else
-        local p = Players:GetPlayerFromCharacter(model)
+        local p = getPlayerFromChar(model)
         if p then
             hl.FillColor = Color3.fromRGB(255, 0, 0)
             hl.OutlineColor = Color3.new(1, 1, 1)
@@ -1065,13 +1558,22 @@ local function applyESP(model, isWhite)
     end
     hl.FillTransparency = 0.72
     hl.OutlineTransparency = 0.1
-    applyESPHealth(model, isWhite)
+
+    if Config.ShowESPHealth then
+        applyESPHealth(model, isWhite, refs, er)
+    end
 end
+
+local lastESPState = Config.ESP
+local lastShowHealthState = Config.ShowESPHealth
 
 task.spawn(function()
     while not isUnloaded do
         task.wait(0.2)
-        if Config.ESP then
+        local nowESP = Config.ESP
+        local nowShowHealth = Config.ShowESPHealth
+
+        if nowESP then
             local seen = {}
             for _, p in ipairs(Players:GetPlayers()) do
                 if p ~= LP and p.Character and isEntityAlive(p.Character) then
@@ -1085,82 +1587,101 @@ task.spawn(function()
                     applyESP(npc, isWhitelisted(npc))
                 end
             end
-            for model in pairs(activeHighlights) do
+            local toClean = {}
+            for model in pairs(espRefs) do
                 if not seen[model] or not isEntityAlive(model) then
-                    removeESP(model)
+                    table.insert(toClean, model)
                 end
             end
-            for _, d in ipairs(workspace:GetDescendants()) do
-                if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-                    local m = d:FindFirstAncestorOfClass("Model")
-                    if (not Config.ShowESPHealth) or (not m) or (not seen[m]) or (not isEntityAlive(m)) then
-                        d:Destroy()
-                    end
-                end
-            end
-        else
-            for model in pairs(activeHighlights) do removeESP(model) end
+            for _, m in ipairs(toClean) do removeESP(m) end
+        end
+
+        if lastESPState and not nowESP then
+            for model in pairs(espRefs) do removeESP(model) end
+        end
+
+        if lastShowHealthState and not nowShowHealth then
             cleanupESPHealth()
         end
+
+        lastESPState = nowESP
+        lastShowHealthState = nowShowHealth
     end
 end)
 
 -- ================= 自瞄 =================
+local candidatesBuf = {}
+local function compareDist(a, b) return a.dist < b.dist end
+local raycastParams = RaycastParams.new()
+raycastParams.FilterType = Enum.RaycastFilterType.Exclude
+raycastParams.IgnoreWater = true
+
 local function getClosestToCrosshair()
+    local candidates = candidatesBuf
+    table.clear(candidates)
+
     local center = Camera.ViewportSize / 2
-    local closestPart, predictedPos = nil, nil
-    local shortestDist = Config.FOV
+    local camPos = Camera.CFrame.Position
 
-    local function checkTarget(model, isWhite)
-        if isWhite or not model then return end
-        if not isEntityAlive(model) then return end
-        if Config.TeamCheck and isTeammate(model) then return end
-        local hum = model:FindFirstChildOfClass("Humanoid")
-        local part = resolveAimPart(model)
-        local hrp = model:FindFirstChild("HumanoidRootPart")
+    local function consider(model)
+        if not passesAimFilter(model) then return end
+        local refs = getRefs(model)
+        local hum = refs.hum
+        local part = resolveAimPartFromRefs(refs)
         if not (hum and hum.Health > 0 and part) then return end
-
-        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+        local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
         if not onScreen then return end
-        local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-        if dist >= shortestDist then return end
-
-        local visible = true
-        if Config.WallCheck then
-            local rp = RaycastParams.new()
-            rp.FilterDescendantsInstances = {LP.Character, model}
-            rp.FilterType = Enum.RaycastFilterType.Exclude
-            rp.IgnoreWater = true
-            if workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, rp) then
-                visible = false
-            end
-        end
-        if not visible then return end
-
-        shortestDist = dist
-        closestPart = part
-        if Config.Prediction and hrp then
-            local travelTime = (part.Position - Camera.CFrame.Position).Magnitude / Config.BulletSpeed
-            predictedPos = part.Position + hrp.AssemblyLinearVelocity * travelTime * Config.PredictMultiplier
-        else
-            predictedPos = part.Position
-        end
+        local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+        if d >= Config.FOV then return end
+        table.insert(candidates, {model = model, part = part, dist = d})
     end
 
     for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LP and p.Character then checkTarget(p.Character, isWhitelisted(p)) end
+        if p ~= LP and p.Character then consider(p.Character) end
     end
     for _, npc in ipairs(NPCCache) do
-        if npc and npc.Parent then checkTarget(npc, isWhitelisted(npc)) end
+        if npc and npc.Parent then consider(npc) end
     end
-    return closestPart, predictedPos
+
+    if #candidates == 0 then return nil, nil end
+    if #candidates > 1 then
+        table.sort(candidates, compareDist)
+    end
+
+    local checked = 0
+    for _, c in ipairs(candidates) do
+        checked += 1
+        if checked > 6 then break end
+        local blocked = false
+        if Config.WallCheck then
+            local filter = { c.model }
+            if LP.Character then table.insert(filter, LP.Character) end
+            raycastParams.FilterDescendantsInstances = filter
+            if workspace:Raycast(camPos, c.part.Position - camPos, raycastParams) then
+                blocked = true
+            end
+        end
+        if not blocked then
+            local refs = getRefs(c.model)
+            local hrp = refs.hrp
+            local predicted = c.part.Position
+            if Config.Prediction and hrp and hrp.Parent then
+                local t = (c.part.Position - camPos).Magnitude / Config.BulletSpeed
+                predicted = c.part.Position + hrp.AssemblyLinearVelocity * t * Config.PredictMultiplier
+            end
+            return c.part, predicted
+        end
+    end
+    return nil, nil
 end
 
 RunService:BindToRenderStep("AimAssistAim", Enum.RenderPriority.Camera.Value + 2, function()
     if isUnloaded or not Config.Enabled then return end
     local target, aimPos = getClosestToCrosshair()
-    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-    if not (target and aimPos and hrp) then return end
+    if not (target and aimPos) then return end
+    local lpRefs = lpChar and getRefs(lpChar)
+    local hrp = lpRefs and lpRefs.hrp
+    if not hrp or not hrp.Parent then return end
     Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, aimPos)
     if Config.BodyLock then
         local cur = hrp.Position
@@ -1181,6 +1702,18 @@ task.defer(function()
     print("[AimAssist] 队伍系统:", id or "无")
 end)
 
+task.defer(function()
+    task.wait(1)
+    if isUnloaded then return end
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
+            d:Destroy()
+        elseif d:IsA("Highlight") and d.Name == "BrutalESP" then
+            d:Destroy()
+        end
+    end
+end)
+
 updateFovUI()
 RefreshWhitelistUI()
-print("[移动端适配版·透视类折叠] 已注入。")
+print("[移动端适配版·折叠组(透视类/性能优化含移除尸体)·Fullbright·FastInteract] 已注入。")
