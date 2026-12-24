@@ -12,18 +12,18 @@ local LP = Players.LocalPlayer
 
 local Config = {
     Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
-    ESP = false, FOV = 90, BulletSpeed = 1000, Prediction = true,
-    PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
+    ESP = true, FOV = 150, BulletSpeed = 1000, Prediction = false,
+    PredictMultiplier = 0.4, ShowTargetUI = false, TeamCheck = true,
     ShowSelfHP = true,
     ShowESPHealth = true,
-    QuickInteract = false,
+    QuickInteract = true,
     NightVision = false,
     ESPDistance = 300,
     AimDistance = 300,
     -- 碰撞箱
-    Hitbox = false,
+    Hitbox = true,
     HitboxPart = "Head",
-    HitboxSize = Vector3.new(5, 5, 5),
+    HitboxSize = Vector3.new(7, 7, 7),
 }
 
 -- ================= 队伍系统 Adapter =================
