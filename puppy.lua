@@ -1,4 +1,4 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -6,6 +6,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local TweenService = game:GetService("TweenService")
 local CollectionService = game:GetService("CollectionService")
+local Lighting = game:GetService("Lighting")
 local Camera = workspace.CurrentCamera
 local LP = Players.LocalPlayer
 
@@ -15,6 +16,10 @@ local Config = {
     PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
     ShowSelfHP = true,
     ShowESPHealth = true,
+    QuickInteract = false,
+    NightVision = false,
+    ESPDistance = 500,
+    AimDistance = 500,
 }
 
 -- ================= 队伍系统 Adapter =================
@@ -142,6 +147,51 @@ end
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+
+-- ================= 夜视 =================
+local nvOriginals, nvCC = nil, nil
+
+local function setNightVision(enable)
+    if enable then
+        if nvOriginals == nil then
+            nvOriginals = {
+                Brightness      = Lighting.Brightness,
+                Ambient         = Lighting.Ambient,
+                OutdoorAmbient  = Lighting.OutdoorAmbient,
+                ClockTime       = Lighting.ClockTime,
+                FogEnd          = Lighting.FogEnd,
+                GlobalShadows   = Lighting.GlobalShadows,
+            }
+        end
+        Lighting.Brightness     = 2
+        Lighting.Ambient        = Color3.fromRGB(140, 140, 140)
+        Lighting.OutdoorAmbient = Color3.fromRGB(140, 140, 140)
+        Lighting.FogEnd         = math.max(Lighting.FogEnd, 1e6)
+        Lighting.GlobalShadows  = false
+        if not nvCC or not nvCC.Parent then
+            nvCC = Instance.new("ColorCorrectionEffect")
+            nvCC.Name = "NV_Brighten"
+            nvCC.Brightness = 0.35
+            nvCC.Contrast   = 0.15
+            nvCC.Saturation = 0.1
+            nvCC.Parent = Lighting
+        end
+        nvCC.Enabled = true
+    else
+        if nvOriginals then
+            Lighting.Brightness     = nvOriginals.Brightness
+            Lighting.Ambient        = nvOriginals.Ambient
+            Lighting.OutdoorAmbient = nvOriginals.OutdoorAmbient
+            Lighting.ClockTime      = nvOriginals.ClockTime
+            Lighting.FogEnd         = nvOriginals.FogEnd
+            Lighting.GlobalShadows  = nvOriginals.GlobalShadows
+            nvOriginals = nil
+        end
+        if nvCC and nvCC.Parent then
+            nvCC.Enabled = false
+        end
+    end
+end
 
 -- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
@@ -555,6 +605,14 @@ createToggle("显示自身血量", Config.ShowSelfHP, function(v)
     Config.ShowSelfHP = v
     SelfHPFrame.Visible = v
 end)
+createToggle("交互加速", Config.QuickInteract, function(v)
+    Config.QuickInteract = v
+    sweepInteract(v)
+end)
+createToggle("夜视", Config.NightVision, function(v)
+    Config.NightVision = v
+    setNightVision(v)
+end)
 
 local AimPartBtn = Instance.new("TextButton")
 AimPartBtn.Size = UDim2.new(1, 0, 0, 30)
@@ -585,6 +643,18 @@ local function resolveAimPart(model)
             or model:FindFirstChild("Torso")
             or model:FindFirstChild("HumanoidRootPart")
     end
+end
+
+-- ================= 距离辅助 =================
+local function getEntityRootPos(model)
+    local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
+    return root and root.Position
+end
+
+local function isWithinESPRange(model)
+    local pos = getEntityRootPos(model)
+    if not pos then return false end
+    return (Camera.CFrame.Position - pos).Magnitude <= Config.ESPDistance
 end
 
 -- ================= FOV 控件 =================
@@ -632,6 +702,96 @@ registerButton(PlusBtn, function()
     Config.FOV = math.min(500, Config.FOV + 20)
     FovLabel.Text = "FOV: " .. Config.FOV
     updateFovUI()
+end)
+
+-- ================= ESP 距离控件 =================
+local ESPDistContainer = Instance.new("Frame")
+ESPDistContainer.Size = UDim2.new(1, 0, 0, 30)
+ESPDistContainer.BackgroundTransparency = 1
+ESPDistContainer.LayoutOrder = getNewOrder()
+ESPDistContainer.Parent = MainScroll
+
+local ESPDistLabel = Instance.new("TextLabel", ESPDistContainer)
+ESPDistLabel.Size = UDim2.new(0, 120, 1, 0)
+ESPDistLabel.BackgroundTransparency = 1
+ESPDistLabel.Text = "ESP距离: " .. Config.ESPDistance
+ESPDistLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+ESPDistLabel.TextXAlignment = Enum.TextXAlignment.Left
+ESPDistLabel.Font = Enum.Font.GothamBold
+ESPDistLabel.TextSize = 14
+
+local ESPDistMinus = Instance.new("TextButton", ESPDistContainer)
+ESPDistMinus.Size = UDim2.new(0, 35, 0, 28)
+ESPDistMinus.Position = UDim2.new(1, -85, 0, 1)
+ESPDistMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+ESPDistMinus.Text = "-"
+ESPDistMinus.TextColor3 = Color3.new(1, 1, 1)
+ESPDistMinus.TextSize = 20
+ESPDistMinus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", ESPDistMinus).CornerRadius = UDim.new(0, 6)
+
+local ESPDistPlus = Instance.new("TextButton", ESPDistContainer)
+ESPDistPlus.Size = UDim2.new(0, 45, 0, 28)
+ESPDistPlus.Position = UDim2.new(1, -45, 0, 1)
+ESPDistPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+ESPDistPlus.Text = "+"
+ESPDistPlus.TextColor3 = Color3.new(1, 1, 1)
+ESPDistPlus.TextSize = 20
+ESPDistPlus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", ESPDistPlus).CornerRadius = UDim.new(0, 6)
+
+registerButton(ESPDistMinus, function()
+    Config.ESPDistance = math.max(100, Config.ESPDistance - 100)
+    ESPDistLabel.Text = "ESP距离: " .. Config.ESPDistance
+end)
+registerButton(ESPDistPlus, function()
+    Config.ESPDistance = math.min(5000, Config.ESPDistance + 100)
+    ESPDistLabel.Text = "ESP距离: " .. Config.ESPDistance
+end)
+
+-- ================= 自瞄距离控件 =================
+local AimDistContainer = Instance.new("Frame")
+AimDistContainer.Size = UDim2.new(1, 0, 0, 30)
+AimDistContainer.BackgroundTransparency = 1
+AimDistContainer.LayoutOrder = getNewOrder()
+AimDistContainer.Parent = MainScroll
+
+local AimDistLabel = Instance.new("TextLabel", AimDistContainer)
+AimDistLabel.Size = UDim2.new(0, 120, 1, 0)
+AimDistLabel.BackgroundTransparency = 1
+AimDistLabel.Text = "自瞄距离: " .. Config.AimDistance
+AimDistLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+AimDistLabel.TextXAlignment = Enum.TextXAlignment.Left
+AimDistLabel.Font = Enum.Font.GothamBold
+AimDistLabel.TextSize = 14
+
+local AimDistMinus = Instance.new("TextButton", AimDistContainer)
+AimDistMinus.Size = UDim2.new(0, 35, 0, 28)
+AimDistMinus.Position = UDim2.new(1, -85, 0, 1)
+AimDistMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+AimDistMinus.Text = "-"
+AimDistMinus.TextColor3 = Color3.new(1, 1, 1)
+AimDistMinus.TextSize = 20
+AimDistMinus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", AimDistMinus).CornerRadius = UDim.new(0, 6)
+
+local AimDistPlus = Instance.new("TextButton", AimDistContainer)
+AimDistPlus.Size = UDim2.new(0, 45, 0, 28)
+AimDistPlus.Position = UDim2.new(1, -45, 0, 1)
+AimDistPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+AimDistPlus.Text = "+"
+AimDistPlus.TextColor3 = Color3.new(1, 1, 1)
+AimDistPlus.TextSize = 20
+AimDistPlus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", AimDistPlus).CornerRadius = UDim.new(0, 6)
+
+registerButton(AimDistMinus, function()
+    Config.AimDistance = math.max(50, Config.AimDistance - 50)
+    AimDistLabel.Text = "自瞄距离: " .. Config.AimDistance
+end)
+registerButton(AimDistPlus, function()
+    Config.AimDistance = math.min(2000, Config.AimDistance + 50)
+    AimDistLabel.Text = "自瞄距离: " .. Config.AimDistance
 end)
 
 -- ================= 白名单输入 =================
@@ -878,6 +1038,47 @@ task.spawn(function()
     end
 end)
 
+-- ================= 交互加速 =================
+local function setInteractPrompt(prompt, enable)
+    if enable then
+        if prompt:GetAttribute("_QI_Hold") == nil then
+            prompt:SetAttribute("_QI_Hold", prompt.HoldDuration)
+            prompt:SetAttribute("_QI_LoS",  prompt.RequiresLineOfSight)
+        end
+        prompt.HoldDuration        = 0
+        prompt.RequiresLineOfSight = false
+    else
+        local origHold = prompt:GetAttribute("_QI_Hold")
+        if origHold ~= nil then
+            prompt.HoldDuration        = origHold
+            prompt.RequiresLineOfSight = prompt:GetAttribute("_QI_LoS") ~= false
+            prompt:SetAttribute("_QI_Hold", nil)
+            prompt:SetAttribute("_QI_LoS",  nil)
+        end
+    end
+end
+
+local function sweepInteract(enable)
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            setInteractPrompt(d, enable)
+        end
+    end
+end
+
+addConnection(workspace.DescendantAdded:Connect(function(d)
+    if Config.QuickInteract and d:IsA("ProximityPrompt") then
+        task.defer(function() setInteractPrompt(d, true) end)
+    end
+end))
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.4)
+        if Config.QuickInteract then sweepInteract(true) end
+    end
+end)
+
 -- ================= 卸载 & ESP 清理 =================
 local function cleanupESPHealth()
     for _, d in ipairs(workspace:GetDescendants()) do
@@ -920,6 +1121,10 @@ local function UnloadAim()
     for model in pairs(activeHighlights) do removeESP(model) end
     activeHighlights = {}
     cleanupESPHealth()
+    sweepInteract(false)
+    setNightVision(false)
+    if nvCC and nvCC.Parent then nvCC:Destroy() end
+    nvCC = nil
     for _, conn in pairs(Connections) do pcall(function() conn:Disconnect() end) end
     Connections = {}
     for k in pairs(Whitelist) do Whitelist[k] = nil end
@@ -1074,13 +1279,13 @@ task.spawn(function()
         if Config.ESP then
             local seen = {}
             for _, p in ipairs(Players:GetPlayers()) do
-                if p ~= LP and p.Character and isEntityAlive(p.Character) then
+                if p ~= LP and p.Character and isEntityAlive(p.Character) and isWithinESPRange(p.Character) then
                     seen[p.Character] = true
                     applyESP(p.Character, isWhitelisted(p))
                 end
             end
             for _, npc in ipairs(NPCCache) do
-                if npc and npc.Parent and isEntityAlive(npc) then
+                if npc and npc.Parent and isEntityAlive(npc) and isWithinESPRange(npc) then
                     seen[npc] = true
                     applyESP(npc, isWhitelisted(npc))
                 end
@@ -1119,6 +1324,8 @@ local function getClosestToCrosshair()
         local part = resolveAimPart(model)
         local hrp = model:FindFirstChild("HumanoidRootPart")
         if not (hum and hum.Health > 0 and part) then return end
+
+        if (Camera.CFrame.Position - part.Position).Magnitude > Config.AimDistance then return end
 
         local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
         if not onScreen then return end
@@ -1183,4 +1390,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[移动端适配版·透视类折叠] 已注入。")
+print("[移动端适配版·距离控制] 已注入。")
