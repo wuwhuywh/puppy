@@ -1,4 +1,4 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制 + 碰撞箱(排除自身/队友/白名单 + 可调大小)
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -18,8 +18,12 @@ local Config = {
     ShowESPHealth = true,
     QuickInteract = false,
     NightVision = false,
-    ESPDistance = 500,
-    AimDistance = 500,
+    ESPDistance = 300,
+    AimDistance = 300,
+    -- 碰撞箱
+    Hitbox = false,
+    HitboxPart = "Head",
+    HitboxSize = Vector3.new(5, 5, 5),
 }
 
 -- ================= 队伍系统 Adapter =================
@@ -147,6 +151,69 @@ end
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+
+-- ================= 碰撞箱 (Hitbox，排除自身/队友/白名单) =================
+local hitboxCache = {}
+
+local function applyHitbox(part)
+    if not Config.Hitbox or hitboxCache[part] then return end
+    hitboxCache[part] = {
+        Size = part.Size,
+        Transparency = part.Transparency,
+        CanCollide = part.CanCollide,
+    }
+    part.Size = Config.HitboxSize
+    part.Transparency = 0.6
+    part.CanCollide = false
+end
+
+local function cleanupHitbox(part)
+    local d = hitboxCache[part]
+    if not d then return end
+    part.Size = d.Size
+    part.Transparency = d.Transparency
+    part.CanCollide = d.CanCollide
+    hitboxCache[part] = nil
+end
+
+local function cleanupAllHitboxes()
+    for part in pairs(hitboxCache) do
+        cleanupHitbox(part)
+    end
+end
+
+local function shouldSkipHitbox(model)
+    if Players:GetPlayerFromCharacter(model) == LP then return true end
+    if isWhitelisted(model) then return true end
+    if Config.TeamCheck and isTeammate(model) then return true end
+    return false
+end
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.5)
+        if Config.Hitbox then
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") then
+                    local head = obj:FindFirstChild(Config.HitboxPart)
+                    if head then
+                        if shouldSkipHitbox(obj) then
+                            cleanupHitbox(head)
+                        else
+                            applyHitbox(head)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+addConnection(LP.CharacterAdded:Connect(function(char)
+    addConnection(char.DescendantRemoving:Connect(function(desc)
+        if desc:IsA("BasePart") then cleanupHitbox(desc) end
+    end))
+end))
 
 -- ================= 夜视 =================
 local nvOriginals, nvCC = nil, nil
@@ -379,7 +446,6 @@ local UIListLayout = Instance.new("UIListLayout", MainScroll)
 UIListLayout.Padding = UDim.new(0, 8)
 UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 
--- 缩小开关：Panel 右侧外侧 4px，顶部与 Panel 顶部齐平
 local MinBtn = Instance.new("TextButton", Panel)
 MinBtn.Size = UDim2.new(0, 30, 0, 30)
 MinBtn.AnchorPoint = Vector2.new(0, 0)
@@ -542,13 +608,23 @@ local function createToggle(labelText, initialValue, callback, parentOverride)
     Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
 
     local state = initialValue
+    local function setVisual(v)
+        local ti = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        TweenService:Create(toggleBtn, ti, {BackgroundColor3 = v and Color3.fromRGB(0, 170, 0) or Color3.fromRGB(60, 60, 60)}):Play()
+        TweenService:Create(knob, ti, {Position = v and UDim2.new(0, 22, 0, 2) or UDim2.new(0, 2, 0, 2)}):Play()
+    end
+
     registerButton(toggleBtn, function()
         state = not state
-        local ti = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-        TweenService:Create(toggleBtn, ti, {BackgroundColor3 = state and Color3.fromRGB(0, 170, 0) or Color3.fromRGB(60, 60, 60)}):Play()
-        TweenService:Create(knob, ti, {Position = state and UDim2.new(0, 22, 0, 2) or UDim2.new(0, 2, 0, 2)}):Play()
+        setVisual(state)
         callback(state)
     end)
+
+    return {
+        btn = toggleBtn,
+        set = function(v) state = v; setVisual(v) end,
+        get = function() return state end,
+    }
 end
 
 -- ================= 透视类折叠组 =================
@@ -613,6 +689,74 @@ createToggle("夜视", Config.NightVision, function(v)
     Config.NightVision = v
     setNightVision(v)
 end)
+
+local hitboxToggle = createToggle("碰撞箱", Config.Hitbox, function(v)
+    Config.Hitbox = v
+    if not v then cleanupAllHitboxes() end
+end)
+
+-- ================= 碰撞箱大小控件 =================
+local HitboxSizeContainer = Instance.new("Frame")
+HitboxSizeContainer.Size = UDim2.new(1, 0, 0, 30)
+HitboxSizeContainer.BackgroundTransparency = 1
+HitboxSizeContainer.LayoutOrder = getNewOrder()
+HitboxSizeContainer.Parent = MainScroll
+
+local HitboxSizeLabel = Instance.new("TextLabel", HitboxSizeContainer)
+HitboxSizeLabel.Size = UDim2.new(0, 120, 1, 0)
+HitboxSizeLabel.BackgroundTransparency = 1
+HitboxSizeLabel.Text = "碰撞箱大小: " .. math.floor(Config.HitboxSize.X)
+HitboxSizeLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+HitboxSizeLabel.TextXAlignment = Enum.TextXAlignment.Left
+HitboxSizeLabel.Font = Enum.Font.GothamBold
+HitboxSizeLabel.TextSize = 14
+
+local HBMinus = Instance.new("TextButton", HitboxSizeContainer)
+HBMinus.Size = UDim2.new(0, 35, 0, 28)
+HBMinus.Position = UDim2.new(1, -85, 0, 1)
+HBMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+HBMinus.Text = "-"
+HBMinus.TextColor3 = Color3.new(1, 1, 1)
+HBMinus.TextSize = 20
+HBMinus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", HBMinus).CornerRadius = UDim.new(0, 6)
+
+local HBPlus = Instance.new("TextButton", HitboxSizeContainer)
+HBPlus.Size = UDim2.new(0, 45, 0, 28)
+HBPlus.Position = UDim2.new(1, -45, 0, 1)
+HBPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+HBPlus.Text = "+"
+HBPlus.TextColor3 = Color3.new(1, 1, 1)
+HBPlus.TextSize = 20
+HBPlus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", HBPlus).CornerRadius = UDim.new(0, 6)
+
+local function setHitboxSize(newSize)
+    newSize = math.clamp(math.floor(newSize), 1, 30)
+    Config.HitboxSize = Vector3.new(newSize, newSize, newSize)
+    HitboxSizeLabel.Text = "碰撞箱大小: " .. newSize
+    if Config.Hitbox then
+        cleanupAllHitboxes()
+    end
+end
+
+registerButton(HBMinus, function()
+    setHitboxSize(Config.HitboxSize.X - 1)
+end)
+registerButton(HBPlus, function()
+    setHitboxSize(Config.HitboxSize.X + 1)
+end)
+
+addConnection(UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.RightControl then
+        local nv = not Config.Hitbox
+        Config.Hitbox = nv
+        hitboxToggle.set(nv)
+        if not nv then cleanupAllHitboxes() end
+        print("[Hitbox] " .. (nv and "ON" or "OFF"))
+    end
+end))
 
 local AimPartBtn = Instance.new("TextButton")
 AimPartBtn.Size = UDim2.new(1, 0, 0, 30)
@@ -1117,10 +1261,12 @@ local function UnloadAim()
     isUnloaded = true
     Config.Enabled = false
     Config.ESP = false
+    Config.Hitbox = false
     pcall(function() RunService:UnbindFromRenderStep("AimAssistAim") end)
     for model in pairs(activeHighlights) do removeESP(model) end
     activeHighlights = {}
     cleanupESPHealth()
+    cleanupAllHitboxes()
     sweepInteract(false)
     setNightVision(false)
     if nvCC and nvCC.Parent then nvCC:Destroy() end
@@ -1390,4 +1536,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[移动端适配版·距离控制] 已注入。")
+print("[移动端适配版·距离控制+碰撞箱(排除自身/队友/白名单)+可调大小] 已注入。")
