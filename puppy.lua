@@ -152,6 +152,47 @@ local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
 
+-- ================= 交互加速（提前定义，确保 toggle 回调能捕获局部变量） =================
+local function setInteractPrompt(prompt, enable)
+    if enable then
+        if prompt:GetAttribute("_QI_Hold") == nil then
+            prompt:SetAttribute("_QI_Hold", prompt.HoldDuration)
+            prompt:SetAttribute("_QI_LoS",  prompt.RequiresLineOfSight)
+        end
+        prompt.HoldDuration        = 0
+        prompt.RequiresLineOfSight = false
+    else
+        local origHold = prompt:GetAttribute("_QI_Hold")
+        if origHold ~= nil then
+            prompt.HoldDuration        = origHold
+            prompt.RequiresLineOfSight = prompt:GetAttribute("_QI_LoS") ~= false
+            prompt:SetAttribute("_QI_Hold", nil)
+            prompt:SetAttribute("_QI_LoS",  nil)
+        end
+    end
+end
+
+local function sweepInteract(enable)
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then
+            setInteractPrompt(d, enable)
+        end
+    end
+end
+
+addConnection(workspace.DescendantAdded:Connect(function(d)
+    if Config.QuickInteract and d:IsA("ProximityPrompt") then
+        task.defer(function() setInteractPrompt(d, true) end)
+    end
+end))
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.4)
+        if Config.QuickInteract then sweepInteract(true) end
+    end
+end)
+
 -- ================= 碰撞箱 (Hitbox，排除自身/队友/白名单) =================
 local hitboxCache = {}
 
@@ -1179,47 +1220,6 @@ task.spawn(function()
                 TF_Stroke.Color = Color3.fromRGB(60, 60, 60)
             end
         end
-    end
-end)
-
--- ================= 交互加速 =================
-local function setInteractPrompt(prompt, enable)
-    if enable then
-        if prompt:GetAttribute("_QI_Hold") == nil then
-            prompt:SetAttribute("_QI_Hold", prompt.HoldDuration)
-            prompt:SetAttribute("_QI_LoS",  prompt.RequiresLineOfSight)
-        end
-        prompt.HoldDuration        = 0
-        prompt.RequiresLineOfSight = false
-    else
-        local origHold = prompt:GetAttribute("_QI_Hold")
-        if origHold ~= nil then
-            prompt.HoldDuration        = origHold
-            prompt.RequiresLineOfSight = prompt:GetAttribute("_QI_LoS") ~= false
-            prompt:SetAttribute("_QI_Hold", nil)
-            prompt:SetAttribute("_QI_LoS",  nil)
-        end
-    end
-end
-
-local function sweepInteract(enable)
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("ProximityPrompt") then
-            setInteractPrompt(d, enable)
-        end
-    end
-end
-
-addConnection(workspace.DescendantAdded:Connect(function(d)
-    if Config.QuickInteract and d:IsA("ProximityPrompt") then
-        task.defer(function() setInteractPrompt(d, true) end)
-    end
-end))
-
-task.spawn(function()
-    while not isUnloaded do
-        task.wait(0.4)
-        if Config.QuickInteract then sweepInteract(true) end
     end
 end)
 
