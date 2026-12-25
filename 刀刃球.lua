@@ -1,1089 +1,1119 @@
-local ws = game:GetService("Workspace")
-local rs = game:GetService("RunService")
-local uis = game:GetService("UserInputService")
-local pps = game:GetService("ProximityPromptService")
-local plrs = game:GetService("Players")
-local lighting = game:GetService("Lighting")
-local cg = game:GetService("CoreGui")
+-- [完整版] 顶部拖动空白 + 右侧缩小开关 + 白名单ZIndex修复 + 多队伍 + ESP + 静默/平滑自瞄 + 停电重生适配
+if getgenv().UnloadAim then getgenv().UnloadAim() end
 
-local cam = ws.CurrentCamera
-local lplr = plrs.LocalPlayer
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local CollectionService = game:GetService("CollectionService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local Camera = workspace.CurrentCamera
+local LP = Players.LocalPlayer
 
-local toggles = {
-    AimAssist = false,
+local Config = {
+    Enabled = true,
+    AimPart = "Head",
+    BodyLock = false,          -- 默认关闭硬锁身体，避免物理卡顿
+    WallCheck = true,
     ESP = false,
-    PlayerESP = false,
-    Hitboxes = false,
-    Fullbright = false,
-    InstantInteract = false,
-    DelCorpses = false,
-    Speed = false,
-    HealthBars = true,
-    InfAmmo = false,
-    -- 优化
-    LowVisuals = false,
-    InstanceOptimizer = false,
-    ParticleCap = false,
-    UltraPotato = false,
+    ObjectESP = false,         -- 物资/发电机/保险丝透视
+    AutoInteract = false,      -- 自动交互/开箱/修机
+    NoRecoil = false,          -- 无后坐力/无扩散
+    InfiniteStamina = false,   -- 无限体力/防减速
+    FOV = 150,
+    BulletSpeed = 1000,
+    Prediction = true,
+    PredictMultiplier = 0.4,
+    AimSmooth = 0.35,          -- 镜头自瞄平滑度 (1=瞬锁)
+    ShowTargetUI = true,
+    TeamCheck = true
 }
 
-local cfg = {
-    aimStrength = 0.5,
-    fov = 60,
-    targetPart = "Head",
-    maxDist = 500,
-    delCorpses = true,
-    maxEsp = 10,
-    espFill = Color3.fromRGB(255, 0, 0),
-    espOutline = Color3.fromRGB(255, 255, 255),
-    fillTrans = 0.5,
-    outTrans = 0,
-    scanRate = 0.5,
-    speed = 16,
-}
-
-local hitboxCfg = {
-    enabled = true,
-    part = "Head",
-    size = Vector3.new(2, 2, 2),
-    show = true,
-    color = BrickColor.new("Bright red"),
-    trans = 0.7,
-    refreshRate = 1
-}
-
--- ===== 界面初始化 =====
-local gui = Instance.new("ScreenGui")
-gui.Name = "OmniMenu"
-gui.Parent = cg
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-gui.ResetOnSpawn = false
-
-local main = Instance.new("Frame")
-main.Name = "main"
-main.Parent = gui
-main.BackgroundColor3 = Color3.fromRGB(28, 28, 33)
-main.BorderSizePixel = 0
-main.Position = UDim2.new(0.05, 0, 0.2, 0)
-main.Size = UDim2.new(0, 220, 0, 460)
-main.Active = true
-main.Draggable = true
-main.ClipsDescendants = true
-
-local mainCorner = Instance.new("UICorner")
-mainCorner.CornerRadius = UDim.new(0, 10)
-mainCorner.Parent = main
-
-local mainStroke = Instance.new("UIStroke")
-mainStroke.Color = Color3.fromRGB(60, 60, 72)
-mainStroke.Thickness = 1
-mainStroke.Transparency = 0.4
-mainStroke.Parent = main
-
-local title = Instance.new("TextLabel")
-title.Parent = main
-title.BackgroundColor3 = Color3.fromRGB(22, 22, 27)
-title.Size = UDim2.new(1, 0, 0, 36)
-title.Font = Enum.Font.GothamBold
-title.Text = "  辅助菜单"
-title.TextColor3 = Color3.fromRGB(235, 235, 240)
-title.TextSize = 14
-title.BorderSizePixel = 0
-title.TextXAlignment = Enum.TextXAlignment.Left
-
-local minBtn = Instance.new("TextButton")
-minBtn.Parent = main
-minBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
-minBtn.Position = UDim2.new(1, -32, 0, 6)
-minBtn.Size = UDim2.new(0, 24, 0, 24)
-minBtn.Font = Enum.Font.GothamBold
-minBtn.Text = "−"
-minBtn.TextColor3 = Color3.fromRGB(235, 235, 240)
-minBtn.TextSize = 16
-minBtn.BorderSizePixel = 0
-minBtn.AutoButtonColor = false
-minBtn.ZIndex = 10
-
-local minCorner = Instance.new("UICorner")
-minCorner.CornerRadius = UDim.new(0, 6)
-minCorner.Parent = minBtn
-
-local scroll = Instance.new("ScrollingFrame")
-scroll.Name = "Scroll"
-scroll.Parent = main
-scroll.BackgroundTransparency = 1
-scroll.BorderSizePixel = 0
-scroll.Position = UDim2.new(0, 0, 0, 42)
-scroll.Size = UDim2.new(1, 0, 1, -46)
-scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-scroll.ScrollBarThickness = 3
-scroll.ScrollBarImageColor3 = Color3.fromRGB(80, 80, 95)
-scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-
-local layout = Instance.new("UIListLayout")
-layout.Parent = scroll
-layout.Padding = UDim.new(0, 6)
-layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-layout.SortOrder = Enum.SortOrder.LayoutOrder
-
-local isMin = false
-local origSize = main.Size
-
-minBtn.MouseButton1Click:Connect(function()
-    isMin = not isMin
-    if isMin then
-        origSize = main.Size
-        scroll.Visible = false
-        title.Visible = false
-        main.Size = UDim2.new(0, 36, 0, 36)
-        minBtn.Position = UDim2.new(0, 6, 0, 6)
-        minBtn.Text = "+"
-        minBtn.BackgroundColor3 = Color3.fromRGB(60, 170, 90)
-    else
-        main.Size = origSize
-        scroll.Visible = true
-        title.Visible = true
-        minBtn.Position = UDim2.new(1, -32, 0, 6)
-        minBtn.Text = "−"
-        minBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
-    end
-end)
-
--- 分组标题
-local function createSection(name)
-    local lbl = Instance.new("TextLabel")
-    lbl.Parent = scroll
-    lbl.BackgroundTransparency = 1
-    lbl.Size = UDim2.new(0.9, 0, 0, 20)
-    lbl.Font = Enum.Font.GothamBold
-    lbl.Text = "  " .. name
-    lbl.TextColor3 = Color3.fromRGB(130, 130, 145)
-    lbl.TextSize = 11
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.BorderSizePixel = 0
+-- ================= 队伍系统 Adapter =================
+local function asPlayer(inst)
+    if not inst or typeof(inst) ~= "Instance" then return nil end
+    if inst:IsA("Player") then return inst end
+    if inst:IsA("Model") then return Players:GetPlayerFromCharacter(inst) end
+    return nil
 end
 
-local function createToggle(name, key)
-    local row = Instance.new("TextButton")
-    row.Size = UDim2.new(0.9, 0, 0, 36)
-    row.BackgroundColor3 = Color3.fromRGB(38, 38, 44)
-    row.BorderSizePixel = 0
-    row.Text = ""
-    row.AutoButtonColor = false
-    row.Parent = scroll
-    local rc = Instance.new("UICorner")
-    rc.CornerRadius = UDim.new(0, 8)
-    rc.Parent = row
-
-    local lbl = Instance.new("TextLabel")
-    lbl.BackgroundTransparency = 1
-    lbl.Position = UDim2.new(0, 12, 0, 0)
-    lbl.Size = UDim2.new(1, -66, 1, 0)
-    lbl.Font = Enum.Font.Gotham
-    lbl.Text = name
-    lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
-    lbl.TextSize = 13
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.Parent = row
-
-    local sw = Instance.new("Frame")
-    sw.Size = UDim2.new(0, 40, 0, 20)
-    sw.Position = UDim2.new(1, -52, 0.5, -10)
-    sw.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
-    sw.BorderSizePixel = 0
-    sw.Parent = row
-    local swc = Instance.new("UICorner")
-    swc.CornerRadius = UDim.new(1, 0)
-    swc.Parent = sw
-
-    local knob = Instance.new("Frame")
-    knob.Size = UDim2.new(0, 16, 0, 16)
-    knob.Position = UDim2.new(0, 2, 0.5, -8)
-    knob.BackgroundColor3 = Color3.fromRGB(235, 235, 240)
-    knob.BorderSizePixel = 0
-    knob.Parent = sw
-    local kc = Instance.new("UICorner")
-    kc.CornerRadius = UDim.new(1, 0)
-    kc.Parent = knob
-
-    local function refresh()
-        if toggles[key] then
-            sw.BackgroundColor3 = Color3.fromRGB(60, 170, 90)
-            knob.Position = UDim2.new(1, -18, 0.5, -8)
-        else
-            sw.BackgroundColor3 = Color3.fromRGB(60, 60, 72)
-            knob.Position = UDim2.new(0, 2, 0.5, -8)
-        end
-    end
-    refresh()
-
-    row.MouseButton1Click:Connect(function()
-        toggles[key] = not toggles[key]
-        refresh()
-        if key == "ESP" and not toggles.ESP then
-            for _, v in ipairs(ws:GetDescendants()) do
-                if v.Name == "NPCHighlight" then v:Destroy() end
+local TeamAdapters = {
+    function(inst)
+        local p = asPlayer(inst)
+        if p and p.Team then return "RBLX:" .. p.Team.Name end
+        return nil
+    end,
+    function(inst)
+        local p = asPlayer(inst)
+        if p and p.TeamColor then return "COLOR:" .. tostring(p.TeamColor) end
+        return nil
+    end,
+    function(inst)
+        local candidates = {}
+        local p = asPlayer(inst)
+        if p then table.insert(candidates, p) end
+        if p and p.Character then table.insert(candidates, p.Character) end
+        table.insert(candidates, inst)
+        for _, obj in ipairs(candidates) do
+            if obj and typeof(obj) == "Instance" then
+                for _, key in ipairs({"TeamId","TeamID","teamId","Team","team","TeamName","Side"}) do
+                    local v = obj:GetAttribute(key)
+                    if v ~= nil then return "ATTR:" .. tostring(v) end
+                end
             end
         end
-    end)
+        return nil
+    end,
+    function(inst)
+        local candidates = {}
+        local p = asPlayer(inst)
+        if p then table.insert(candidates, p) end
+        if p and p.Character then table.insert(candidates, p.Character) end
+        table.insert(candidates, inst)
+        for _, obj in ipairs(candidates) do
+            if obj and typeof(obj) == "Instance" then
+                for _, tag in ipairs(CollectionService:GetTags(obj)) do
+                    local id = tag:match("^[Tt]eam[:%_%-](.+)$")
+                    if id then return "TAG:" .. id end
+                end
+            end
+        end
+        return nil
+    end,
+}
+
+local function getTeamId(inst)
+    if not inst then return nil end
+    for _, adapter in ipairs(TeamAdapters) do
+        local ok, id = pcall(adapter, inst)
+        if ok and id then return id end
+    end
+    return nil
 end
 
-local function createSlider(name, minV, maxV, def, cb)
-    local row = Instance.new("Frame")
-    row.Size = UDim2.new(0.9, 0, 0, 44)
-    row.BackgroundColor3 = Color3.fromRGB(38, 38, 44)
-    row.BorderSizePixel = 0
-    row.Parent = scroll
-    local rc = Instance.new("UICorner")
-    rc.CornerRadius = UDim.new(0, 8)
-    rc.Parent = row
+local function isTeammate(inst)
+    local myId = getTeamId(LP)
+    if not myId then return false end
+    local targetId = getTeamId(inst)
+    return targetId ~= nil and targetId == myId
+end
 
-    local lbl = Instance.new("TextLabel")
+-- ================= 白名单 =================
+local Whitelist = setmetatable({}, {__mode = "k"})
+
+local function resolveEntity(inst)
+    if not inst or typeof(inst) ~= "Instance" then return nil end
+    if inst:IsA("Player") then return inst end
+    if inst:IsA("Model") then
+        return Players:GetPlayerFromCharacter(inst) or inst
+    end
+    if inst:IsA("BasePart") then
+        local model = inst:FindFirstAncestorOfClass("Model")
+        if model then return Players:GetPlayerFromCharacter(model) or model end
+    end
+    return nil
+end
+
+local function getEntityName(inst)
+    if not inst then return "?" end
+    if typeof(inst) ~= "Instance" then return tostring(inst) end
+    if inst:IsA("Player") then
+        return (inst.DisplayName ~= "" and inst.DisplayName) or inst.Name
+    end
+    return inst.Name or tostring(inst)
+end
+
+local function isWhitelisted(inst)
+    local ent = resolveEntity(inst)
+    return ent ~= nil and Whitelist[ent] == true
+end
+
+local Connections = {}
+local function addConnection(c) table.insert(Connections, c) end
+local isUnloaded = false
+local activeHighlights = {}
+local activeBillboards = {}
+local ButtonRegistry = {}
+local NPCCache = {}
+local ObjectCache = {}
+
+-- ================= UI 构建 =================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "AimAssistUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+local ok = pcall(function() ScreenGui.Parent = game:GetService("CoreGui") end)
+if not ok then ScreenGui.Parent = LP:WaitForChild("PlayerGui") end
+
+local FovCircle = Instance.new("Frame")
+FovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FovCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
+FovCircle.Size = UDim2.fromOffset(Config.FOV * 2, Config.FOV * 2)
+FovCircle.BackgroundTransparency = 1
+FovCircle.Visible = Config.Enabled
+FovCircle.Parent = ScreenGui
+Instance.new("UICorner", FovCircle).CornerRadius = UDim.new(1, 0)
+local FovStroke = Instance.new("UIStroke", FovCircle)
+FovStroke.Color = Color3.fromRGB(0, 255, 255)
+FovStroke.Thickness = 1.5
+FovStroke.Transparency = 0.5
+
+local function updateFovUI()
+    FovCircle.Size = UDim2.fromOffset(Config.FOV * 2, Config.FOV * 2)
+    FovCircle.Visible = Config.Enabled
+end
+
+local TargetFrame = Instance.new("Frame")
+TargetFrame.Size = UDim2.new(0, 180, 0, 35)
+TargetFrame.Position = UDim2.new(0.5, -90, 0.15, 0)
+TargetFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+TargetFrame.BackgroundTransparency = 0.3
+TargetFrame.BorderSizePixel = 0
+TargetFrame.Visible = Config.ShowTargetUI
+TargetFrame.ZIndex = 20
+TargetFrame.Parent = ScreenGui
+Instance.new("UICorner", TargetFrame).CornerRadius = UDim.new(0, 6)
+local TF_Stroke = Instance.new("UIStroke", TargetFrame)
+TF_Stroke.Color = Color3.fromRGB(0, 255, 255)
+TF_Stroke.Thickness = 1.5
+
+local TargetDisplay = Instance.new("TextLabel")
+TargetDisplay.Size = UDim2.new(1, 0, 1, 0)
+TargetDisplay.BackgroundTransparency = 1
+TargetDisplay.TextColor3 = Color3.fromRGB(150, 150, 150)
+TargetDisplay.Font = Enum.Font.GothamBold
+TargetDisplay.TextSize = 14
+TargetDisplay.Text = "当前瞄准: 无"
+TargetDisplay.ZIndex = 21
+TargetDisplay.Parent = TargetFrame
+
+local Panel = Instance.new("Frame")
+Panel.Size = UDim2.new(0, 250, 0, 360)
+Panel.Position = UDim2.new(1, -270, 0.15, 0)
+Panel.BackgroundTransparency = 1
+Panel.ClipsDescendants = false
+Panel.Parent = ScreenGui
+
+local BgFrame = Instance.new("Frame")
+BgFrame.Size = UDim2.new(1, 0, 1, 0)
+BgFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+BgFrame.BackgroundTransparency = 0.2
+BgFrame.BorderSizePixel = 0
+BgFrame.ZIndex = 1
+BgFrame.Parent = Panel
+Instance.new("UICorner", BgFrame).CornerRadius = UDim.new(0, 10)
+local BgStroke = Instance.new("UIStroke", BgFrame)
+BgStroke.Color = Color3.fromRGB(60, 60, 60)
+BgStroke.Thickness = 1.5
+BgStroke.Transparency = 0.5
+
+local DragBar = Instance.new("Frame")
+DragBar.Name = "DragBar"
+DragBar.Size = UDim2.new(1, 0, 0, 28)
+DragBar.Position = UDim2.new(0, 0, 0, 0)
+DragBar.BackgroundTransparency = 1
+DragBar.ZIndex = 5
+DragBar.Parent = Panel
+
+local DragHandle = Instance.new("Frame")
+DragHandle.AnchorPoint = Vector2.new(0.5, 0.5)
+DragHandle.Position = UDim2.new(0.5, 0, 0.5, 0)
+DragHandle.Size = UDim2.new(0, 40, 0, 4)
+DragHandle.BackgroundColor3 = Color3.fromRGB(100, 100, 100)
+DragHandle.BackgroundTransparency = 0.3
+DragHandle.BorderSizePixel = 0
+DragHandle.ZIndex = 6
+DragHandle.Parent = DragBar
+Instance.new("UICorner", DragHandle).CornerRadius = UDim.new(1, 0)
+
+local MainScroll = Instance.new("ScrollingFrame")
+MainScroll.Size = UDim2.new(1, 0, 1, 0)
+MainScroll.Position = UDim2.new(0, 0, 0, 0)
+MainScroll.BackgroundTransparency = 1
+MainScroll.BorderSizePixel = 0
+MainScroll.ScrollBarThickness = 3
+MainScroll.ScrollBarImageColor3 = Color3.fromRGB(100, 100, 100)
+MainScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+MainScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+MainScroll.ZIndex = 2
+MainScroll.Parent = Panel
+
+local UIPadding = Instance.new("UIPadding", MainScroll)
+UIPadding.PaddingTop = UDim.new(0, 34)
+UIPadding.PaddingBottom = UDim.new(0, 12)
+UIPadding.PaddingLeft = UDim.new(0, 10)
+UIPadding.PaddingRight = UDim.new(0, 12)
+
+local UIListLayout = Instance.new("UIListLayout", MainScroll)
+UIListLayout.Padding = UDim.new(0, 8)
+UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local MinBtn = Instance.new("TextButton", Panel)
+MinBtn.Size = UDim2.new(0, 30, 0, 30)
+MinBtn.AnchorPoint = Vector2.new(0, 0.5)
+MinBtn.Position = UDim2.new(1, 4, 0.5, 0)
+MinBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+MinBtn.Text = "-"
+MinBtn.TextColor3 = Color3.new(1, 1, 1)
+MinBtn.TextSize = 18
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.AutoButtonColor = false
+MinBtn.ZIndex = 10
+Instance.new("UICorner", MinBtn).CornerRadius = UDim.new(1, 0)
+local MinStroke = Instance.new("UIStroke", MinBtn)
+MinStroke.Color = Color3.fromRGB(100, 100, 100)
+MinStroke.Thickness = 1
+
+local BallBtn = Instance.new("TextButton")
+BallBtn.Size = UDim2.new(0, 45, 0, 45)
+BallBtn.Position = Panel.Position
+BallBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 255)
+BallBtn.Text = "UI"
+BallBtn.TextColor3 = Color3.new(1, 1, 1)
+BallBtn.TextSize = 14
+BallBtn.Font = Enum.Font.GothamBold
+BallBtn.AutoButtonColor = false
+BallBtn.Visible = false
+BallBtn.ZIndex = 10
+BallBtn.Parent = ScreenGui
+Instance.new("UICorner", BallBtn).CornerRadius = UDim.new(1, 0)
+
+-- 预声明 NameBox，避免后面拖拽引用报错
+local NameBox
+
+-- ================= 拖拽 & 点击 =================
+local dragging, dragStart, startPos, dragDistance = false, nil, nil, 0
+local currentTouchedBtn, draggingGui = nil, nil
+
+local function isPointInGui(gui, point)
+    if not gui or not gui.Parent then return false end
+    local cur = gui
+    while cur and cur ~= ScreenGui do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        cur = cur.Parent
+    end
+    local pos, size = gui.AbsolutePosition, gui.AbsoluteSize
+    return point.X >= pos.X and point.X <= pos.X + size.X
+       and point.Y >= pos.Y and point.Y <= pos.Y + size.Y
+end
+
+addConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+       and input.UserInputType ~= Enum.UserInputType.Touch then return end
+    if UserInputService:GetFocusedTextBox() then return end
+
+    local point = input.Position
+    if isPointInGui(Panel, point) or isPointInGui(BallBtn, point)
+       or isPointInGui(TargetFrame, point) or isPointInGui(MinBtn, point) then
+        if NameBox and isPointInGui(NameBox, point) then return end
+        dragging = true
+        dragStart = point
+        dragDistance = 0
+        currentTouchedBtn = nil
+        if isPointInGui(MinBtn, point) then
+            draggingGui = nil
+        elseif isPointInGui(DragBar, point) then
+            draggingGui = Panel
+        elseif isPointInGui(BallBtn, point) then
+            draggingGui = BallBtn
+        elseif isPointInGui(TargetFrame, point) then
+            draggingGui = TargetFrame
+        else
+            draggingGui = nil
+        end
+        if draggingGui then startPos = draggingGui.Position end
+        for _, data in ipairs(ButtonRegistry) do
+            if isPointInGui(data.btn, point) then
+                currentTouchedBtn = data
+                break
+            end
+        end
+    end
+end))
+
+addConnection(UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        dragDistance = math.abs(delta.X) + math.abs(delta.Y)
+        if draggingGui then
+            draggingGui.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
+                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end
+end))
+
+addConnection(UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+       and input.UserInputType ~= Enum.UserInputType.Touch then return end
+    if dragging then
+        dragging = false
+        if dragDistance < 10 and currentTouchedBtn then
+            currentTouchedBtn.callback()
+        end
+        currentTouchedBtn = nil
+        draggingGui = nil
+    end
+end))
+
+local function registerButton(btn, callback)
+    btn.Active = false
+    table.insert(ButtonRegistry, {btn = btn, callback = callback})
+end
+
+registerButton(MinBtn, function()
+    Panel.Visible = false
+    BallBtn.Visible = true
+    BallBtn.Position = Panel.Position
+end)
+
+registerButton(BallBtn, function()
+    BallBtn.Visible = false
+    Panel.Visible = true
+    Panel.Position = BallBtn.Position
+end)
+
+-- ================= 控件生成 =================
+local currentLayoutOrder = 1
+local function getNewOrder() currentLayoutOrder += 1 return currentLayoutOrder end
+
+local function createToggle(labelText, initialValue, callback)
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(1, 0, 0, 30)
+    container.BackgroundTransparency = 1
+    container.LayoutOrder = getNewOrder()
+    container.Parent = MainScroll
+
+    local lbl = Instance.new("TextLabel", container)
+    lbl.Size = UDim2.new(0, 165, 1, 0)
     lbl.BackgroundTransparency = 1
-    lbl.Position = UDim2.new(0, 12, 0, 5)
-    lbl.Size = UDim2.new(1, -70, 0, 16)
-    lbl.Font = Enum.Font.Gotham
-    lbl.Text = name
-    lbl.TextColor3 = Color3.fromRGB(235, 235, 240)
-    lbl.TextSize = 12
+    lbl.Text = labelText
+    lbl.TextColor3 = Color3.fromRGB(230, 230, 230)
     lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.Parent = row
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 13
+    lbl.ZIndex = 2
 
-    local valLbl = Instance.new("TextLabel")
-    valLbl.BackgroundTransparency = 1
-    valLbl.Position = UDim2.new(1, -60, 0, 5)
-    valLbl.Size = UDim2.new(0, 48, 0, 16)
-    valLbl.Font = Enum.Font.Gotham
-    valLbl.Text = tostring(def)
-    valLbl.TextColor3 = Color3.fromRGB(150, 150, 165)
-    valLbl.TextSize = 12
-    valLbl.TextXAlignment = Enum.TextXAlignment.Right
-    valLbl.Parent = row
+    local toggleBtn = Instance.new("TextButton", container)
+    toggleBtn.Size = UDim2.new(0, 44, 0, 24)
+    toggleBtn.Position = UDim2.new(1, -48, 0.5, -12)
+    toggleBtn.BackgroundColor3 = initialValue and Color3.fromRGB(0, 170, 0) or Color3.fromRGB(60, 60, 60)
+    toggleBtn.Text = ""
+    toggleBtn.AutoButtonColor = false
+    toggleBtn.ZIndex = 2
+    Instance.new("UICorner", toggleBtn).CornerRadius = UDim.new(1, 0)
 
-    local back = Instance.new("Frame")
-    back.BackgroundColor3 = Color3.fromRGB(22, 22, 27)
-    back.Position = UDim2.new(0, 12, 0, 30)
-    back.Size = UDim2.new(1, -24, 0, 6)
-    back.BorderSizePixel = 0
-    back.Parent = row
-    local bc = Instance.new("UICorner")
-    bc.CornerRadius = UDim.new(1, 0)
-    bc.Parent = back
+    local knob = Instance.new("Frame", toggleBtn)
+    knob.Size = UDim2.new(0, 20, 0, 20)
+    knob.Position = initialValue and UDim2.new(0, 22, 0, 2) or UDim2.new(0, 2, 0, 2)
+    knob.BackgroundColor3 = Color3.new(1, 1, 1)
+    knob.ZIndex = 3
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
 
-    local fill = Instance.new("Frame")
-    fill.BackgroundColor3 = Color3.fromRGB(60, 170, 90)
-    fill.Size = UDim2.new((def - minV) / (maxV - minV), 0, 1, 0)
-    fill.BorderSizePixel = 0
-    fill.Parent = back
-    local fc = Instance.new("UICorner")
-    fc.CornerRadius = UDim.new(1, 0)
-    fc.Parent = fill
-
-    local dragging = false
-    local function update(input)
-        local pos = math.clamp((input.Position.X - back.AbsolutePosition.X) / back.AbsoluteSize.X, 0, 1)
-        fill.Size = UDim2.new(pos, 0, 1, 0)
-        local val = minV + (maxV - minV) * pos
-        val = math.floor(val * 100) / 100
-        valLbl.Text = tostring(val)
-        if cb then cb(val) end
-    end
-
-    back.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            update(input)
-        end
-    end)
-
-    uis.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-        end
-    end)
-
-    uis.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-            update(input)
-        end
+    local state = initialValue
+    registerButton(toggleBtn, function()
+        state = not state
+        local ti = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        TweenService:Create(toggleBtn, ti, {BackgroundColor3 = state and Color3.fromRGB(0, 170, 0) or Color3.fromRGB(60, 60, 60)}):Play()
+        TweenService:Create(knob, ti, {Position = state and UDim2.new(0, 22, 0, 2) or UDim2.new(0, 2, 0, 2)}):Play()
+        callback(state)
     end)
 end
 
--- ===== 菜单项 =====
-createSection("常规")
-createToggle("自瞄辅助", "AimAssist")
-createToggle("NPC 透视", "ESP")
-createToggle("玩家透视", "PlayerESP")
-createToggle("大碰撞箱", "Hitboxes")
-createToggle("全亮", "Fullbright")
-createToggle("瞬间交互", "InstantInteract")
-createToggle("清理尸体", "DelCorpses")
-createToggle("移速修改", "Speed")
-createToggle("血量显示", "HealthBars")
-createToggle("无限子弹", "InfAmmo")
-
-createSection("参数设置")
-createSlider("自瞄强度", 0.01, 1.0, cfg.aimStrength, function(v) cfg.aimStrength = v end)
-createSlider("视野范围", 10, 300, cfg.fov, function(v) cfg.fov = v end)
-createSlider("碰撞箱尺寸", 1, 20, hitboxCfg.size.X, function(v) hitboxCfg.size = Vector3.new(v, v, v) end)
-createSlider("行走速度", 1, 100, cfg.speed, function(v) cfg.speed = v end)
-
-createSection("性能优化")
-createToggle("低画质", "LowVisuals")
-createToggle("实例优化", "InstanceOptimizer")
-createToggle("粒子限制", "ParticleCap")
-createToggle("极致土豆", "UltraPotato")
-
-uis.InputBegan:Connect(function(input, gpe)
-    if not gpe and input.KeyCode == Enum.KeyCode.RightControl then
-        main.Visible = not main.Visible
+createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
+createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
+createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
+createToggle("人物透视 (ESP)", Config.ESP, function(v) Config.ESP = v end)
+createToggle("物资/机子透视", Config.ObjectESP, function(v)
+    Config.ObjectESP = v
+    if not v then
+        for _, bb in pairs(activeBillboards) do
+            if bb and bb.Parent then bb:Destroy() end
+        end
+        activeBillboards = {}
     end
 end)
+createToggle("自动交互/开箱修机", Config.AutoInteract, function(v) Config.AutoInteract = v end)
+createToggle("无后坐力/无扩散", Config.NoRecoil, function(v) Config.NoRecoil = v end)
+createToggle("无限体力/防减速", Config.InfiniteStamina, function(v) Config.InfiniteStamina = v end)
+createToggle("自动预判", Config.Prediction, function(v) Config.Prediction = v end)
+createToggle("显示目标框", Config.ShowTargetUI, function(v)
+    Config.ShowTargetUI = v
+    TargetFrame.Visible = v
+end)
 
--- ===== 移速修改 =====
-local lastSpeed = false
+-- ================= R6/R15 Part 解析 =================
+local function resolveAimPart(model)
+    if not model then return nil end
+    return model:FindFirstChild("Head") or model:FindFirstChild("HumanoidRootPart")
+end
 
-uis.InputBegan:Connect(function(input, gpe)
-    if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
-        if toggles.Speed then
-            local hum = lplr.Character and lplr.Character:FindFirstChildOfClass("Humanoid")
-            if hum then hum.WalkSpeed = 16 end
+-- ================= 面板其余控件 =================
+local FovContainer = Instance.new("Frame")
+FovContainer.Size = UDim2.new(1, 0, 0, 30)
+FovContainer.BackgroundTransparency = 1
+FovContainer.LayoutOrder = getNewOrder()
+FovContainer.Parent = MainScroll
+
+local FovLabel = Instance.new("TextLabel", FovContainer)
+FovLabel.Size = UDim2.new(0, 90, 1, 0)
+FovLabel.BackgroundTransparency = 1
+FovLabel.Text = "FOV: " .. Config.FOV
+FovLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+FovLabel.TextXAlignment = Enum.TextXAlignment.Left
+FovLabel.Font = Enum.Font.GothamBold
+FovLabel.TextSize = 14
+
+local MinusBtn = Instance.new("TextButton", FovContainer)
+MinusBtn.Size = UDim2.new(0, 35, 0, 28)
+MinusBtn.Position = UDim2.new(1, -85, 0, 1)
+MinusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+MinusBtn.Text = "-"
+MinusBtn.TextColor3 = Color3.new(1, 1, 1)
+MinusBtn.TextSize = 20
+MinusBtn.Font = Enum.Font.GothamBold
+Instance.new("UICorner", MinusBtn).CornerRadius = UDim.new(0, 6)
+
+local PlusBtn = Instance.new("TextButton", FovContainer)
+PlusBtn.Size = UDim2.new(0, 45, 0, 28)
+PlusBtn.Position = UDim2.new(1, -45, 0, 1)
+PlusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+PlusBtn.Text = "+"
+PlusBtn.TextColor3 = Color3.new(1, 1, 1)
+PlusBtn.TextSize = 20
+PlusBtn.Font = Enum.Font.GothamBold
+Instance.new("UICorner", PlusBtn).CornerRadius = UDim.new(0, 6)
+
+registerButton(MinusBtn, function()
+    Config.FOV = math.max(20, Config.FOV - 20)
+    FovLabel.Text = "FOV: " .. Config.FOV
+    updateFovUI()
+end)
+registerButton(PlusBtn, function()
+    Config.FOV = math.min(500, Config.FOV + 20)
+    FovLabel.Text = "FOV: " .. Config.FOV
+    updateFovUI()
+end)
+
+local NameInputContainer = Instance.new("Frame")
+NameInputContainer.Size = UDim2.new(1, 0, 0, 30)
+NameInputContainer.BackgroundTransparency = 1
+NameInputContainer.LayoutOrder = getNewOrder()
+NameInputContainer.Parent = MainScroll
+
+NameBox = Instance.new("TextBox", NameInputContainer)
+NameBox.Size = UDim2.new(1, -55, 1, 0)
+NameBox.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
+NameBox.TextColor3 = Color3.new(1, 1, 1)
+NameBox.PlaceholderText = "输入玩家/人机名"
+NameBox.PlaceholderColor3 = Color3.fromRGB(150, 150, 150)
+NameBox.Text = ""
+NameBox.Font = Enum.Font.Gotham
+NameBox.TextSize = 13
+NameBox.ZIndex = 3
+Instance.new("UICorner", NameBox).CornerRadius = UDim.new(0, 6)
+
+local AddBtn = Instance.new("TextButton", NameInputContainer)
+AddBtn.Size = UDim2.new(0, 50, 0, 30)
+AddBtn.Position = UDim2.new(1, -50, 0, 0)
+AddBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 255)
+AddBtn.Text = "添加"
+AddBtn.TextColor3 = Color3.new(1, 1, 1)
+AddBtn.TextSize = 13
+AddBtn.Font = Enum.Font.GothamBold
+AddBtn.ZIndex = 3
+Instance.new("UICorner", AddBtn).CornerRadius = UDim.new(0, 6)
+
+local AimButtonsContainer = Instance.new("Frame")
+AimButtonsContainer.Size = UDim2.new(1, 0, 0, 32)
+AimButtonsContainer.BackgroundTransparency = 1
+AimButtonsContainer.LayoutOrder = getNewOrder()
+AimButtonsContainer.Parent = MainScroll
+
+local AimAddBtn = Instance.new("TextButton", AimButtonsContainer)
+AimAddBtn.Size = UDim2.new(0.5, -5, 1, 0)
+AimAddBtn.BackgroundColor3 = Color3.fromRGB(0, 200, 0)
+AimAddBtn.Text = "准心加白"
+AimAddBtn.TextColor3 = Color3.new(1, 1, 1)
+AimAddBtn.TextSize = 13
+AimAddBtn.Font = Enum.Font.GothamBold
+AimAddBtn.ZIndex = 3
+Instance.new("UICorner", AimAddBtn).CornerRadius = UDim.new(0, 6)
+
+local AimRemoveBtn = Instance.new("TextButton", AimButtonsContainer)
+AimRemoveBtn.Size = UDim2.new(0.5, -5, 1, 0)
+AimRemoveBtn.Position = UDim2.new(0.5, 5, 0, 0)
+AimRemoveBtn.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+AimRemoveBtn.Text = "准心移除"
+AimRemoveBtn.TextColor3 = Color3.new(1, 1, 1)
+AimRemoveBtn.TextSize = 13
+AimRemoveBtn.Font = Enum.Font.GothamBold
+AimRemoveBtn.ZIndex = 3
+Instance.new("UICorner", AimRemoveBtn).CornerRadius = UDim.new(0, 6)
+
+local WhitelistContainer = Instance.new("Frame")
+WhitelistContainer.Size = UDim2.new(1, 0, 0, 0)
+WhitelistContainer.AutomaticSize = Enum.AutomaticSize.Y
+WhitelistContainer.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+WhitelistContainer.BorderSizePixel = 0
+WhitelistContainer.LayoutOrder = getNewOrder()
+WhitelistContainer.ZIndex = 2
+WhitelistContainer.Parent = MainScroll
+Instance.new("UICorner", WhitelistContainer).CornerRadius = UDim.new(0, 6)
+
+local WC_ListLayout = Instance.new("UIListLayout", WhitelistContainer)
+WC_ListLayout.Padding = UDim.new(0, 4)
+WC_ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+
+local WC_Padding = Instance.new("UIPadding", WhitelistContainer)
+WC_Padding.PaddingTop = UDim.new(0, 5)
+WC_Padding.PaddingBottom = UDim.new(0, 5)
+WC_Padding.PaddingLeft = UDim.new(0, 5)
+WC_Padding.PaddingRight = UDim.new(0, 5)
+
+local TeamStatusLabel = Instance.new("TextLabel")
+TeamStatusLabel.Size = UDim2.new(1, 0, 0, 18)
+TeamStatusLabel.BackgroundTransparency = 1
+TeamStatusLabel.Text = "队伍系统: 检测中..."
+TeamStatusLabel.TextColor3 = Color3.fromRGB(120, 120, 120)
+TeamStatusLabel.Font = Enum.Font.Gotham
+TeamStatusLabel.TextSize = 11
+TeamStatusLabel.LayoutOrder = getNewOrder()
+TeamStatusLabel.ZIndex = 3
+TeamStatusLabel.Parent = MainScroll
+
+-- ================= 白名单 UI 刷新（修复 ZIndex 遮挡） =================
+local function RefreshWhitelistUI()
+    for _, child in ipairs(WhitelistContainer:GetChildren()) do
+        if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
+    end
+
+    local entries = {}
+    for inst, v in pairs(Whitelist) do
+        if v and inst and inst.Parent then table.insert(entries, inst) end
+    end
+    table.sort(entries, function(a, b)
+        return getEntityName(a):lower() < getEntityName(b):lower()
+    end)
+
+    if #entries == 0 then
+        local emptyLabel = Instance.new("TextLabel", WhitelistContainer)
+        emptyLabel.Size = UDim2.new(1, 0, 0, 25)
+        emptyLabel.BackgroundTransparency = 1
+        emptyLabel.Text = "无白名单记录"
+        emptyLabel.TextColor3 = Color3.fromRGB(120, 120, 120)
+        emptyLabel.TextSize = 12
+        emptyLabel.Font = Enum.Font.Gotham
+        emptyLabel.ZIndex = 3
+        emptyLabel.Parent = WhitelistContainer
+        return
+    end
+
+    for i, inst in ipairs(entries) do
+        local label = getEntityName(inst)
+        if not inst:IsA("Player") then label = label .. " [NPC]" end
+        local item = Instance.new("TextButton", WhitelistContainer)
+        item.Size = UDim2.new(1, 0, 0, 25)
+        item.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+        item.Text = label
+        item.TextColor3 = Color3.new(1, 1, 1)
+        item.TextSize = 12
+        item.TextTruncate = Enum.TextTruncate.AtEnd
+        item.Font = Enum.Font.Gotham
+        item.LayoutOrder = i
+        item.ZIndex = 3
+        Instance.new("UICorner", item).CornerRadius = UDim.new(0, 4)
+        item.MouseButton1Click:Connect(function()
+            Whitelist[inst] = nil
+            RefreshWhitelistUI()
+        end)
+    end
+end
+
+local function addWhitelist(inst)
+    local ent = resolveEntity(inst)
+    if not ent then return false end
+    Whitelist[ent] = true
+    RefreshWhitelistUI()
+    return true
+end
+
+local function removeWhitelist(inst)
+    local ent = resolveEntity(inst)
+    if not ent or not Whitelist[ent] then return false end
+    Whitelist[ent] = nil
+    RefreshWhitelistUI()
+    return true
+end
+
+local function findByName(name)
+    name = string.lower(name)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and (string.lower(p.Name) == name or string.lower(p.DisplayName) == name) then
+            return p
+        end
+    end
+    for _, npc in ipairs(NPCCache) do
+        if npc and npc.Parent and string.lower(npc.Name) == name then return npc end
+    end
+    return nil
+end
+
+registerButton(AddBtn, function()
+    local name = NameBox.Text
+    if name == "" then return end
+    local inst = findByName(name)
+    if inst then
+        if isWhitelisted(inst) then removeWhitelist(inst) else addWhitelist(inst) end
+    end
+    NameBox.Text = ""
+end)
+
+-- ================= 准心指向（带 FOV 兜底） =================
+local function getTargetOnCrosshairIgnoreWalls()
+    local lookVector = Camera.CFrame.LookVector
+    local camPos = Camera.CFrame.Position
+    local center = Camera.ViewportSize / 2
+    local bestInst, bestDot = nil, 0.92
+    local fallbackInst, fallbackDist = nil, Config.FOV
+
+    local function checkModel(model)
+        if not model or not model.Parent then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health <= 0 then return end
+        local p = Players:GetPlayerFromCharacter(model)
+        if p == LP then return end
+        if Config.TeamCheck and isTeammate(model) then return end
+        local part = resolveAimPart(model)
+        if not part then return end
+        local direction = (part.Position - camPos).Unit
+        local dot = direction:Dot(lookVector)
+        if dot > bestDot then
+            bestDot = dot
+            bestInst = p or model
+        end
+        local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if onScreen then
+            local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+            if d < fallbackDist then
+                fallbackDist = d
+                fallbackInst = p or model
+            end
+        end
+    end
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and p.Character then checkModel(p.Character) end
+    end
+    for _, npc in ipairs(NPCCache) do
+        if npc and npc.Parent then checkModel(npc) end
+    end
+    return bestInst or fallbackInst
+end
+
+registerButton(AimAddBtn, function()
+    local t = getTargetOnCrosshairIgnoreWalls()
+    if t and not isWhitelisted(t) then addWhitelist(t) end
+end)
+
+registerButton(AimRemoveBtn, function()
+    local t = getTargetOnCrosshairIgnoreWalls()
+    if t then removeWhitelist(t) end
+end)
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.1)
+        if Config.ShowTargetUI then
+            local inst = getTargetOnCrosshairIgnoreWalls()
+            if inst then
+                TargetDisplay.Text = "瞄准: " .. getEntityName(inst)
+                if isWhitelisted(inst) then
+                    TargetDisplay.TextColor3 = Color3.fromRGB(0, 255, 0)
+                    TF_Stroke.Color = Color3.fromRGB(0, 255, 0)
+                else
+                    TargetDisplay.TextColor3 = Color3.fromRGB(255, 80, 80)
+                    TF_Stroke.Color = Color3.fromRGB(255, 80, 80)
+                end
+            else
+                TargetDisplay.Text = "瞄准: 无"
+                TargetDisplay.TextColor3 = Color3.fromRGB(150, 150, 150)
+                TF_Stroke.Color = Color3.fromRGB(60, 60, 60)
+            end
         end
     end
 end)
 
-uis.InputEnded:Connect(function(input)
-    if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
-        if toggles.Speed then
-            local hum = lplr.Character and lplr.Character:FindFirstChildOfClass("Humanoid")
-            if hum then hum.WalkSpeed = cfg.speed end
+-- ================= 卸载 =================
+local UnloadBtn = Instance.new("TextButton", MainScroll)
+UnloadBtn.Size = UDim2.new(1, 0, 0, 35)
+UnloadBtn.BackgroundColor3 = Color3.fromRGB(200, 50, 50)
+UnloadBtn.Text = "卸载脚本"
+UnloadBtn.TextColor3 = Color3.new(1, 1, 1)
+UnloadBtn.TextSize = 14
+UnloadBtn.Font = Enum.Font.GothamBold
+UnloadBtn.LayoutOrder = getNewOrder()
+UnloadBtn.ZIndex = 3
+Instance.new("UICorner", UnloadBtn).CornerRadius = UDim.new(0, 6)
+
+local function UnloadAim()
+    isUnloaded = true
+    Config.Enabled = false
+    Config.ESP = false
+    Config.ObjectESP = false
+    Config.AutoInteract = false
+    for _, hl in pairs(activeHighlights) do
+        if hl and hl.Parent then hl:Destroy() end
+    end
+    activeHighlights = {}
+    for _, bb in pairs(activeBillboards) do
+        if bb and bb.Parent then bb:Destroy() end
+    end
+    activeBillboards = {}
+    for _, conn in pairs(Connections) do pcall(function() conn:Disconnect() end) end
+    Connections = {}
+    for k in pairs(Whitelist) do Whitelist[k] = nil end
+    if ScreenGui and ScreenGui.Parent then ScreenGui:Destroy() end
+    getgenv().UnloadAim = nil
+    print("[AimAssist] 已卸载。")
+end
+registerButton(UnloadBtn, UnloadAim)
+getgenv().UnloadAim = UnloadAim
+
+-- ================= NPC 扫描 =================
+task.spawn(function()
+    while not isUnloaded do
+        local newCache = {}
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("Model") and obj ~= LP.Character then
+                local hum = obj:FindFirstChildOfClass("Humanoid")
+                if hum and hum.Health > 0 and not Players:GetPlayerFromCharacter(obj) then
+                    table.insert(newCache, obj)
+                end
+            end
+        end
+        NPCCache = newCache
+        task.wait(1.5)
+    end
+end)
+
+-- ================= 物资/发电机/保险丝/撤离点 扫描 =================
+local OBJECT_KEYWORDS = {
+    "generator", "fuse", "fusebox", "breaker", "crate", "chest", "box",
+    "storage", "loot", "exit", "escape", "relay", "trap", "door", "locker"
+}
+
+local function isTargetObjectName(name)
+    local lower = string.lower(name)
+    for _, kw in ipairs(OBJECT_KEYWORDS) do
+        if string.find(lower, kw, 1, true) then return true end
+    end
+    return false
+end
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(2)
+        if Config.ObjectESP then
+            local newObjects = {}
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if (obj:IsA("Model") or obj:IsA("BasePart")) and isTargetObjectName(obj.Name) then
+                    if not obj:FindFirstAncestorOfClass("Humanoid") then
+                        table.insert(newObjects, obj)
+                    end
+                end
+            end
+            ObjectCache = newObjects
         end
     end
 end)
 
-rs.Heartbeat:Connect(function()
-    local char = lplr.Character
-    if not char then return end
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hum then return end
-
-    if toggles.Speed ~= lastSpeed then
-        lastSpeed = toggles.Speed
-        if not toggles.Speed then
-            hum.WalkSpeed = 16
-        end
-    end
-
-    local shiftHeld = uis:IsKeyDown(Enum.KeyCode.LeftShift) or uis:IsKeyDown(Enum.KeyCode.RightShift)
-    if toggles.Speed and not shiftHeld then
-        hum.WalkSpeed = cfg.speed
-    end
-end)
-
--- ===== 瞬间交互 =====
-local validTargets = {}
-
-pps.PromptShown:Connect(function(prompt)
-    if toggles.InstantInteract then
-        prompt.HoldDuration = 0
-    end
-end)
-
--- ===== NPC 透视 =====
-local function applyEsp(model)
-    if not toggles.ESP then return end
-    local hl = model:FindFirstChild("NPCHighlight")
+-- ================= 人物 ESP =================
+local function applyESP(model, isWhite)
+    if not model or not model.Parent then return end
+    local hl = model:FindFirstChild("BrutalESP")
     if not hl then
         hl = Instance.new("Highlight")
-        hl.Name = "NPCHighlight"
-        hl.Parent = model
-    end
-    hl.FillColor = cfg.espFill
-    hl.OutlineColor = cfg.espOutline
-    hl.FillTransparency = cfg.fillTrans
-    hl.OutlineTransparency = cfg.outTrans
-    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-end
-
--- ===== 玩家透视 =====
-local function applyPlayerESP(state)
-    for _, plr in ipairs(plrs:GetPlayers()) do
-        if plr == lplr then continue end
-        local char = plr.Character
-        if not char then continue end
-        local hl = char:FindFirstChild("PlayerHighlight")
-        if state then
-            if not hl then
-                hl = Instance.new("Highlight")
-                hl.Name = "PlayerHighlight"
-                hl.FillColor = Color3.fromRGB(0, 120, 255)
-                hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-                hl.FillTransparency = 0.5
-                hl.OutlineTransparency = 0
-                hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                hl.Parent = char
-            end
-        else
-            if hl then hl:Destroy() end
-        end
-    end
-end
-
-plrs.PlayerAdded:Connect(function(plr)
-    plr.CharacterAdded:Connect(function(char)
-        if not toggles.PlayerESP then return end
-        task.wait(0.5)
-        local hl = Instance.new("Highlight")
-        hl.Name = "PlayerHighlight"
-        hl.FillColor = Color3.fromRGB(0, 120, 255)
-        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
-        hl.FillTransparency = 0.5
-        hl.OutlineTransparency = 0
+        hl.Name = "BrutalESP"
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-        hl.Parent = char
-    end)
-end)
-
-local lastPlayerESP = false
-rs.Heartbeat:Connect(function()
-    if toggles.PlayerESP ~= lastPlayerESP then
-        lastPlayerESP = toggles.PlayerESP
-        applyPlayerESP(toggles.PlayerESP)
+        hl.Parent = model
+        activeHighlights[model] = hl
     end
-end)
-
--- ===== 准星 =====
-local crossX = Drawing.new("Line")
-local crossY = Drawing.new("Line")
-crossX.Visible, crossY.Visible = true, true
-crossX.Thickness, crossY.Thickness = 2, 2
-crossX.Color, crossY.Color = Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255)
-
-local function refreshTargets()
-    if not (toggles.ESP or toggles.HealthBars) then return end
-    local tTargets = {}
-    local inRange = {}
-    local pPos = cam.CFrame.Position
-
-    if lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart") then
-        pPos = lplr.Character.HumanoidRootPart.Position
-    end
-
-    for _, obj in ipairs(ws:GetChildren()) do
-        if not obj:IsA("Model") then continue end
-        if plrs:GetPlayerFromCharacter(obj) then continue end
-
-        local root = obj.PrimaryPart or obj:FindFirstChild("HumanoidRootPart")
-        local objPos = root and root.Position
-        local dist = objPos and (objPos - pPos).Magnitude or math.huge
-
-        if dist > cfg.maxDist then
-            local old = obj:FindFirstChild("NPCHighlight")
-            if old then old:Destroy() end
-            continue
-        end
-
-        local hum = obj:FindFirstChildOfClass("Humanoid")
-        if hum then
-            if toggles.DelCorpses and hum.Health <= 0 then continue end
-
-            local part = obj:FindFirstChild(cfg.targetPart)
-            if hum.Health > 0 and part and not obj:FindFirstChild("REVIVE") then
-                inRange[#inRange + 1] = {model = obj, dist = dist}
-            else
-                local old = obj:FindFirstChild("NPCHighlight")
-                if old then old:Destroy() end
-            end
-        end
-    end
-
-    table.sort(inRange, function(a, b) return a.dist < b.dist end)
-
-    for i, data in ipairs(inRange) do
-        tTargets[#tTargets + 1] = data.model
-        if i <= cfg.maxEsp then
-            applyEsp(data.model)
+    local isTeam = Config.TeamCheck and isTeammate(model)
+    if isWhite or isTeam then
+        hl.FillColor = Color3.fromRGB(0, 255, 0)
+        hl.OutlineColor = Color3.fromRGB(0, 255, 0)
+    else
+        local p = Players:GetPlayerFromCharacter(model)
+        if p then
+            hl.FillColor = Color3.fromRGB(255, 0, 0)
+            hl.OutlineColor = Color3.new(1, 1, 1)
         else
-            local old = data.model:FindFirstChild("NPCHighlight")
-            if old then old:Destroy() end
+            hl.FillColor = Color3.fromRGB(255, 165, 0)
+            hl.OutlineColor = Color3.new(1, 1, 1)
         end
     end
-    validTargets = tTargets
-end
-
--- ===== 尸体清理循环 =====
-task.spawn(function()
-    while true do
-        if toggles.DelCorpses then
-            for _, obj in ipairs(ws:GetChildren()) do
-                if obj:IsA("Model") then
-                    local hum = obj:FindFirstChildOfClass("Humanoid")
-                    if hum and hum.Health <= 0 then
-                        obj:Destroy()
-                    end
-                end
-            end
-        end
-        task.wait(0.1)
-    end
-end)
-
--- ===== 目标扫描循环 =====
-task.spawn(function()
-    while true do
-        refreshTargets()
-        task.wait(cfg.scanRate)
-    end
-end)
-
--- ===== 自瞄 =====
-rs.RenderStepped:Connect(function(dt)
-    local center = Vector2.new(cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2)
-
-    crossX.From = Vector2.new(center.X - 10, center.Y)
-    crossX.To = Vector2.new(center.X + 10, center.Y)
-    crossY.From = Vector2.new(center.X, center.Y - 10)
-    crossY.To = Vector2.new(center.X, center.Y + 10)
-
-    if not toggles.AimAssist then
-        crossX.Color, crossY.Color = Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255)
-        return
-    end
-
-    local bestTorso = nil
-    local shortest = cfg.fov
-    local ignore = { lplr.Character }
-
-    for _, npc in ipairs(validTargets) do
-        ignore[#ignore + 1] = npc
-    end
-
-    for _, npc in ipairs(validTargets) do
-        local torso = npc:FindFirstChild(cfg.targetPart)
-        if torso then
-            local sPos, onScreen = cam:WorldToViewportPoint(torso.Position)
-            if onScreen then
-                local dist = (Vector2.new(sPos.X, sPos.Y) - center).Magnitude
-                if dist < shortest then
-                    local obscuring = cam:GetPartsObscuringTarget({ torso.Position }, ignore)
-                    local blocked = false
-                    for _, part in ipairs(obscuring) do
-                        local parent = part.Parent
-                        local parentName = parent and parent.Name:lower() or ""
-                        local isDoor = parentName:find("wooden door") or part.Name:lower():find("door")
-                        if isDoor then continue end
-
-                        local isGui = false
-                        local guiCheck = part.Parent
-                        while guiCheck and guiCheck ~= ws do
-                            if guiCheck:IsA("GuiObject") or guiCheck:IsA("BasePlayerGui") or guiCheck:IsA("ScreenGui") then
-                                isGui = true
-                                break
-                            end
-                            guiCheck = guiCheck.Parent
-                        end
-                        if isGui then continue end
-
-                        local ancestor = part.Parent
-                        local inRoom = false
-                        while ancestor and ancestor ~= ws do
-                            local n = ancestor.Name:lower()
-                            if ancestor:IsA("Model") and (n:find("room") or n:find("start") or n:find("bossfight")) then
-                                inRoom = true
-                                break
-                            end
-                            ancestor = ancestor.Parent
-                        end
-
-                        if inRoom then
-                            blocked = true
-                            break
-                        end
-                    end
-                    if not blocked then
-                        bestTorso = torso
-                        shortest = dist
-                    end
-                end
-            end
-        end
-    end
-
-    if bestTorso then
-        crossX.Color, crossY.Color = Color3.fromRGB(255, 0, 0), Color3.fromRGB(255, 0, 0)
-        local root = bestTorso.Parent and bestTorso.Parent:FindFirstChild("HumanoidRootPart")
-        local vel = root and root.AssemblyLinearVelocity or Vector3.zero
-        local pingComp = 0.055
-        local predictedPos = bestTorso.Position + vel * pingComp
-
-        local sPos = cam:WorldToViewportPoint(predictedPos)
-        local dx = sPos.X - center.X
-        local dy = sPos.Y - center.Y
-        local dist2D = math.sqrt(dx * dx + dy * dy)
-
-        if dist2D > 0.5 then
-            local distScale = math.clamp(dist2D / 80, 0.65, 1.0)
-            local strength = cfg.aimStrength * distScale
-
-            if mousemoverel and not uis.TouchEnabled then
-                mousemoverel(dx * strength, dy * strength)
-            else
-                local lerpAlpha = math.clamp(strength * dt * 18, 0, 0.5)
-                local targetCF = CFrame.new(cam.CFrame.Position, predictedPos)
-                cam.CFrame = cam.CFrame:Lerp(targetCF, lerpAlpha)
-            end
-        end
-    else
-        crossX.Color, crossY.Color = Color3.fromRGB(255, 255, 255), Color3.fromRGB(255, 255, 255)
-    end
-end)
-
--- ===== 碰撞箱 =====
-task.spawn(function()
-    while true do
-        for _, obj in ipairs(ws:GetChildren()) do
-            if plrs:GetPlayerFromCharacter(obj) then continue end
-            if obj:IsA("Model") then
-                local hum = obj:FindFirstChildOfClass("Humanoid")
-                local tPart = obj:FindFirstChild(hitboxCfg.part)
-
-                if tPart then
-                    if toggles.Hitboxes and hum and hum.Health > 0 then
-                        if not tPart:GetAttribute("OrigSize") then
-                            tPart:SetAttribute("OrigSize", tPart.Size)
-                            tPart:SetAttribute("OrigTrans", tPart.Transparency)
-                            tPart:SetAttribute("OrigColor", tPart.BrickColor.Name)
-                        end
-                        if tPart.Size ~= hitboxCfg.size then
-                            tPart.Size = hitboxCfg.size
-                            tPart.CanCollide = false
-                            tPart.Massless = true
-                            if hitboxCfg.show then
-                                tPart.Transparency = hitboxCfg.trans
-                                tPart.BrickColor = hitboxCfg.color
-                            end
-                        end
-                    elseif not toggles.Hitboxes then
-                        if tPart:GetAttribute("OrigSize") and tPart.Size ~= tPart:GetAttribute("OrigSize") then
-                            tPart.Size = tPart:GetAttribute("OrigSize")
-                            tPart.Transparency = tPart:GetAttribute("OrigTrans")
-                            tPart.BrickColor = BrickColor.new(tPart:GetAttribute("OrigColor"))
-                        end
-                    end
-                end
-            end
-        end
-        task.wait(hitboxCfg.refreshRate)
-    end
-end)
-
--- ===== 全亮 =====
-lighting.Changed:Connect(function()
-    if not toggles.Fullbright then return end
-    lighting.Brightness = 2
-    lighting.ClockTime = 14
-    lighting.FogEnd = 100000
-    lighting.GlobalShadows = false
-    lighting.Ambient = Color3.fromRGB(178, 178, 178)
-    lighting.OutdoorAmbient = Color3.fromRGB(178, 178, 178)
-end)
-
--- ===== AI 状态禁用 =====
-task.spawn(function()
-    local bannedStates = {
-        Enum.HumanoidStateType.Climbing,
-        Enum.HumanoidStateType.Swimming,
-        Enum.HumanoidStateType.FallingDown,
-        Enum.HumanoidStateType.Ragdoll
-    }
-    while true do
-        task.wait(2)
-        local i = 0
-        for _, obj in ipairs(ws:GetDescendants()) do
-            if obj:IsA("Humanoid") and not plrs:GetPlayerFromCharacter(obj.Parent) then
-                if obj.Health > 0 then
-                    for _, state in ipairs(bannedStates) do
-                        obj:SetStateEnabled(state, false)
-                    end
-                end
-            end
-            i += 1
-            if i % 50 == 0 then task.wait() end
-        end
-    end
-end)
-
--- ===== 低画质 =====
-local lastLowVisuals = false
-local function applyLowVisuals(state)
-    lighting.GlobalShadows = not state
-    for _, v in ipairs(lighting:GetChildren()) do
-        if v:IsA("BlurEffect") or v:IsA("BloomEffect") or v:IsA("SunRaysEffect") then
-            v.Enabled = not state
-        end
-    end
-end
-
-rs.Heartbeat:Connect(function()
-    if toggles.LowVisuals ~= lastLowVisuals then
-        lastLowVisuals = toggles.LowVisuals
-        applyLowVisuals(toggles.LowVisuals)
-    end
-end)
-
--- ===== 实例优化 =====
-task.spawn(function()
-    while true do
-        task.wait(5)
-        if not toggles.InstanceOptimizer then continue end
-        local i = 0
-        for _, v in ipairs(ws:GetDescendants()) do
-            if v:IsA("MeshPart") or v:IsA("UnionOperation") then
-                v.RenderFidelity = Enum.RenderFidelity.Performance
-                local isDebris = not v.Anchored
-                    and v.Size.Magnitude < 4
-                    and not v.Parent:FindFirstChildOfClass("Humanoid")
-                    and not plrs:GetPlayerFromCharacter(v.Parent)
-                if isDebris then
-                    v.CollisionFidelity = Enum.CollisionFidelity.Box
-                end
-            end
-            if v:IsA("BasePart") and not v.Anchored then
-                local sz = v.Size
-                if sz.X < 1 and sz.Y < 1 and sz.Z < 1 then
-                    v.CanTouch = false
-                    v.CanQuery = false
-                end
-            end
-            i += 1
-            if i % 100 == 0 then task.wait() end
-        end
-    end
-end)
-
--- ===== 粒子限制 =====
-local cachedRates = setmetatable({}, {__mode = "k"})
-
-local function applyParticleCap(state)
-    for _, v in ipairs(ws:GetDescendants()) do
-        if v:IsA("ParticleEmitter") then
-            if state then
-                cachedRates[v] = v.Rate
-                v.Rate = 5
-            else
-                if cachedRates[v] then
-                    v.Rate = cachedRates[v]
-                    cachedRates[v] = nil
-                end
-            end
-        end
-    end
-end
-
-local lastParticleCap = false
-rs.Heartbeat:Connect(function()
-    if toggles.ParticleCap ~= lastParticleCap then
-        lastParticleCap = toggles.ParticleCap
-        applyParticleCap(toggles.ParticleCap)
-    end
-end)
-
--- ===== 极致土豆 =====
-local cachedTextures = setmetatable({}, {__mode = "k"})
-
-local function applyUltraPotato(state)
-    for _, v in ipairs(ws:GetDescendants()) do
-        if v:IsA("Texture") or v:IsA("Decal") then
-            if state then
-                cachedTextures[v] = v.Texture
-                v.Texture = ""
-            else
-                if cachedTextures[v] then
-                    v.Texture = cachedTextures[v]
-                    cachedTextures[v] = nil
-                end
-            end
-        end
-    end
-end
-
-local lastUltraPotato = false
-rs.Heartbeat:Connect(function()
-    if toggles.UltraPotato ~= lastUltraPotato then
-        lastUltraPotato = toggles.UltraPotato
-        applyUltraPotato(toggles.UltraPotato)
-    end
-end)
-
--- ===== 血量显示 =====
-local hpDrawings = {}
-local selfHpBg, selfHpFill, selfHpText
-
-if Drawing then
-    selfHpBg = Drawing.new("Square")
-    selfHpBg.Filled = true
-    selfHpBg.Color = Color3.fromRGB(20, 20, 20)
-    selfHpBg.Transparency = 0.4
-
-    selfHpFill = Drawing.new("Square")
-    selfHpFill.Filled = true
-
-    selfHpText = Drawing.new("Text")
-    selfHpText.Size = 14
-    selfHpText.Center = true
-    selfHpText.Outline = true
-    selfHpText.OutlineColor = Color3.fromRGB(0, 0, 0)
-end
-
-local function hpColor(ratio)
-    if ratio > 0.6 then
-        return Color3.fromRGB(60, 200, 90)
-    elseif ratio > 0.3 then
-        return Color3.fromRGB(240, 200, 60)
-    else
-        return Color3.fromRGB(230, 60, 60)
-    end
-end
-
-local function hpHideSelf()
-    if selfHpBg then selfHpBg.Visible = false end
-    if selfHpFill then selfHpFill.Visible = false end
-    if selfHpText then selfHpText.Visible = false end
-end
-
-local function hpClearAll()
-    for npc, bar in pairs(hpDrawings) do
-        bar.bg:Remove()
-        bar.fill:Remove()
-        bar.label:Remove()
-        hpDrawings[npc] = nil
-    end
-    hpHideSelf()
-end
-
-local function hpUpdate()
-    if not Drawing then return end
-
-    -- ESP 目标血条
-    local seen = {}
-    for _, npc in ipairs(validTargets) do
-        seen[npc] = true
-        local hum = npc:FindFirstChildOfClass("Humanoid")
-        local root = npc.PrimaryPart or npc:FindFirstChild("HumanoidRootPart")
-        if hum and root then
-            local headPos = root.Position + Vector3.new(0, hum.HipHeight + 2.2, 0)
-            local sp, onScreen = cam:WorldToViewportPoint(headPos)
-
-            local bar = hpDrawings[npc]
-            if onScreen then
-                if not bar then
-                    bar = {
-                        bg    = Drawing.new("Square"),
-                        fill  = Drawing.new("Square"),
-                        label = Drawing.new("Text"),
-                    }
-                    bar.bg.Filled = true
-                    bar.bg.Color = Color3.fromRGB(20, 20, 20)
-                    bar.bg.Transparency = 0.35
-                    bar.fill.Filled = true
-                    bar.label.Size = 12
-                    bar.label.Center = true
-                    bar.label.Outline = true
-                    bar.label.OutlineColor = Color3.fromRGB(0, 0, 0)
-                    hpDrawings[npc] = bar
-                end
-
-                local ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-                local barW, barH = 70, 6
-                local pos = Vector2.new(sp.X - barW / 2, sp.Y)
-
-                bar.bg.Visible = true
-                bar.bg.Position = pos
-                bar.bg.Size = Vector2.new(barW, barH)
-
-                bar.fill.Visible = true
-                bar.fill.Position = pos
-                bar.fill.Size = Vector2.new(barW * ratio, barH)
-                bar.fill.Color = hpColor(ratio)
-
-                bar.label.Visible = true
-                bar.label.Position = Vector2.new(sp.X, sp.Y - 18)
-                bar.label.Text = string.format("%d / %d", math.floor(hum.Health), math.floor(hum.MaxHealth))
-                bar.label.Color = hpColor(ratio)
-            elseif bar then
-                bar.bg.Visible = false
-                bar.fill.Visible = false
-                bar.label.Visible = false
-            end
-        end
-    end
-
-    for npc, bar in pairs(hpDrawings) do
-        if not seen[npc] then
-            bar.bg:Remove()
-            bar.fill:Remove()
-            bar.label:Remove()
-            hpDrawings[npc] = nil
-        end
-    end
-
-    -- 自身 HP HUD
-    local char = lplr.Character
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
-    if not hum then
-        hpHideSelf()
-        return
-    end
-
-    local vp = cam.ViewportSize
-    local barW, barH = 240, 14
-    local pos = Vector2.new(vp.X / 2 - barW / 2, vp.Y - 84)
-    local ratio = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
-    local color = hpColor(ratio)
-
-    selfHpBg.Visible = true
-    selfHpBg.Position = pos
-    selfHpBg.Size = Vector2.new(barW, barH)
-
-    selfHpFill.Visible = true
-    selfHpFill.Position = pos
-    selfHpFill.Size = Vector2.new(barW * ratio, barH)
-    selfHpFill.Color = color
-
-    selfHpText.Visible = true
-    selfHpText.Position = Vector2.new(vp.X / 2, vp.Y - 106)
-    selfHpText.Text = string.format("生命  %d / %d", math.floor(hum.Health), math.floor(hum.MaxHealth))
-    selfHpText.Color = color
-end
-
-local lastHealthBars = true
-rs.RenderStepped:Connect(function()
-    if toggles.HealthBars ~= lastHealthBars then
-        lastHealthBars = toggles.HealthBars
-        if not toggles.HealthBars then
-            hpClearAll()
-            return
-        end
-    end
-    if toggles.HealthBars then
-        hpUpdate()
-    end
-end)
-
--- ===== 无限子弹 =====
-local function isAmmoName(n)
-    n = tostring(n):lower()
-    return n:find("ammo") or n:find("bullet") or n:find("clip")
-        or n:find("mag") or n:find("round") or n:find("shot")
-        or n:find("reserve")
-end
-
-local function refillAmmo(container)
-    if not container or not container.Parent then return end
-    for _, d in ipairs(container:GetDescendants()) do
-        if d:IsA("IntValue") or d:IsA("NumberValue") or d:IsA("IntConstrainedValue") then
-            if isAmmoName(d.Name) then
-                local maxVal = d:GetAttribute("MaxAmmo") or d:GetAttribute("Max") or 999
-                if type(maxVal) ~= "number" then maxVal = 999 end
-                if d.Value < maxVal then d.Value = maxVal end
-            end
-        end
-    end
-    for _, attr in ipairs(container:GetAttributes()) do
-        if isAmmoName(attr) then
-            local cur = container:GetAttribute(attr)
-            if type(cur) == "number" and cur < 999 then
-                container:SetAttribute(attr, 999)
-            end
-        end
-    end
+    hl.FillTransparency = 0.5
+    hl.OutlineTransparency = 0
 end
 
 task.spawn(function()
-    while true do
-        if toggles.InfAmmo then
-            if lplr.Character then
-                for _, c in ipairs(lplr.Character:GetChildren()) do
-                    if c:IsA("Tool") then refillAmmo(c) end
-                end
+    while not isUnloaded do
+        task.wait(0.5)
+        if Config.ESP then
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LP and p.Character then applyESP(p.Character, isWhitelisted(p)) end
             end
-            for _, attr in ipairs(lplr:GetAttributes()) do
-                if isAmmoName(attr) then
-                    local cur = lplr:GetAttribute(attr)
-                    if type(cur) == "number" and cur < 999 then
-                        lplr:SetAttribute(attr, 999)
-                    end
-                end
+            for _, npc in ipairs(NPCCache) do
+                if npc and npc.Parent then applyESP(npc, isWhitelisted(npc)) end
             end
-            for _, obj in ipairs(ws:GetChildren()) do
-                if obj:IsA("Tool") then refillAmmo(obj) end
+        else
+            for model, hl in pairs(activeHighlights) do
+                if hl and hl.Parent then hl:Destroy() end
+                activeHighlights[model] = nil
             end
         end
-        task.wait(0.05)
     end
 end)
 
-do
-    if getrawmetatable and hookmetamethod and newcclosure then
-        local mt = getrawmetatable(game)
-        local oldNamecall = mt.__namecall
-        setreadonly(mt, false)
-        mt.__namecall = newcclosure(function(self, ...)
-            local method = getnamecallmethod()
-            if method == "FireServer" and typeof(self) == "Instance" and self:IsA("RemoteEvent") then
-                local args = {...}
-                local hasNum = false
-                for _, v in ipairs(args) do
-                    if type(v) == "number" then hasNum = true break end
-                end
-                if toggles.InfAmmo and hasNum then
-                    local path = self.Name
-                    local p = self.Parent
-                    for _ = 1, 3 do
-                        if not p or p == ws then break end
-                        path = p.Name .. "." .. path
-                        p = p.Parent
+-- ================= 物资/目标物 ESP (Billboard) =================
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.6)
+        if Config.ObjectESP then
+            local myChar = LP.Character
+            local myPos = myChar and myChar:FindFirstChild("HumanoidRootPart")
+                and myChar.HumanoidRootPart.Position or Camera.CFrame.Position
+
+            for _, obj in ipairs(ObjectCache) do
+                if obj and obj.Parent then
+                    local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+                    if part and not activeBillboards[obj] then
+                        local bb = Instance.new("BillboardGui")
+                        bb.Name = "ObjESP_BB"
+                        bb.Adornee = part
+                        bb.Size = UDim2.new(0, 120, 0, 30)
+                        bb.AlwaysOnTop = true
+                        bb.Parent = ScreenGui
+
+                        local lbl = Instance.new("TextLabel", bb)
+                        lbl.Size = UDim2.new(1, 0, 1, 0)
+                        lbl.BackgroundTransparency = 1
+                        lbl.TextColor3 = Color3.fromRGB(255, 215, 0)
+                        lbl.TextStrokeTransparency = 0.4
+                        lbl.Font = Enum.Font.GothamBold
+                        lbl.TextSize = 12
+                        lbl.Text = obj.Name
+
+                        activeBillboards[obj] = bb
                     end
-                    local matched = isAmmoName(self.Name) or (self.Parent and isAmmoName(self.Parent.Name))
-                    print(string.format("[无限子弹] %s %s args=%s",
-                        matched and "命中" or "候选", path,
-                        tostring(args[1]) .. (#args > 1 and ("," .. tostring(args[2])) or "")))
-                end
-                if toggles.InfAmmo and (isAmmoName(self.Name) or (self.Parent and isAmmoName(self.Parent.Name))) then
-                    for i, v in ipairs(args) do
-                        if type(v) == "number" and v > 0 and v <= 100 then
-                            args[i] = 999
-                            break
-                        end
-                    end
-                    return oldNamecall(self, table.unpack(args))
                 end
             end
-            return oldNamecall(self, ...)
+
+            for obj, bb in pairs(activeBillboards) do
+                if not obj or not obj.Parent or not Config.ObjectESP then
+                    if bb and bb.Parent then bb:Destroy() end
+                    activeBillboards[obj] = nil
+                else
+                    local part = obj:IsA("BasePart") and obj or obj:FindFirstChildWhichIsA("BasePart", true)
+                    if part then
+                        local dist = (part.Position - myPos).Magnitude
+                        local lbl = bb:FindFirstChildOfClass("TextLabel")
+                        if lbl then
+                            lbl.Text = string.format("%s [%dm]", obj.Name, math.floor(dist))
+                        end
+                    end
+                end
+            end
+        else
+            for obj, bb in pairs(activeBillboards) do
+                if bb and bb.Parent then bb:Destroy() end
+                activeBillboards[obj] = nil
+            end
+        end
+    end
+end)
+
+-- ================= 自动交互 / 秒开箱修机 =================
+addConnection(RunService.Heartbeat:Connect(function()
+    if isUnloaded or not Config.AutoInteract then return end
+    local char = LP.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return end
+    local myPos = hrp.Position
+
+    for _, prompt in ipairs(workspace:GetDescendants()) do
+        if prompt:IsA("ProximityPrompt") and prompt.Enabled then
+            local parent = prompt.Parent
+            local targetPart = parent and (parent:IsA("BasePart") and parent or parent:FindFirstChildWhichIsA("BasePart", true))
+            if targetPart then
+                local dist = (targetPart.Position - myPos).Magnitude
+                if dist <= (prompt.MaxActivationDistance or 10) then
+                    pcall(function()
+                        prompt.HoldDuration = 0
+                        prompt:InputHoldBegin()
+                        task.delay(0.05, function()
+                            pcall(function() prompt:InputHoldEnd() end)
+                        end)
+                    end)
+                end
+            end
+        end
+    end
+end))
+
+-- ================= 无后坐力 / 无扩散 =================
+local function zeroRecoilIn(container)
+    if not container then return end
+    for _, desc in ipairs(container:GetDescendants()) do
+        pcall(function()
+            if desc:IsA("ValueBase") then
+                local n = string.lower(desc.Name)
+                if n:find("recoil") or n:find("spread") or n:find("kick") or n:find("shake") then
+                    if desc:IsA("NumberValue") then desc.Value = 0 end
+                end
+            end
+            local attrs = desc:GetAttributes()
+            for k, v in pairs(attrs) do
+                local lk = string.lower(k)
+                if type(v) == "number" and (lk:find("recoil") or lk:find("spread") or lk:find("kick")) then
+                    pcall(function() desc:SetAttribute(k, 0) end)
+                end
+            end
         end)
-        setreadonly(mt, true)
-    else
-        warn("[无限子弹] 执行器缺少 getrawmetatable / hookmetamethod / newcclosure，仅轮询覆盖生效")
     end
 end
 
--- ===== F1 深度清理 =====
-uis.InputBegan:Connect(function(input, gpe)
-    if gpe then return end
-    if input.KeyCode == Enum.KeyCode.F1 then
-        local cleaned = 0
-        local i = 0
-        for _, v in ipairs(ws:GetChildren()) do
-            if v:IsA("BasePart") and not v.Anchored and not plrs:GetPlayerFromCharacter(v.Parent) then
-                v:Destroy()
-                cleaned += 1
-            end
-            i += 1
-            if i % 50 == 0 then task.wait() end
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(1)
+        if Config.NoRecoil and LP.Character then
+            zeroRecoilIn(LP.Character)
+            local bp = LP:FindFirstChildOfClass("Backpack")
+            if bp then zeroRecoilIn(bp) end
         end
-        applyParticleCap(true)
-        lastParticleCap = true
-        toggles.ParticleCap = true
-        print("深度清理完成，已移除 " .. cleaned .. " 个部件")
     end
 end)
+
+-- ================= 无限体力 / 防减速 =================
+local baseWalkSpeed = 16
+local baseJumpPower = 50
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.2)
+        if Config.InfiniteStamina and LP.Character then
+            local hum = LP.Character:FindFirstChildOfClass("Humanoid")
+            if hum then
+                if hum.WalkSpeed < baseWalkSpeed then
+                    hum.WalkSpeed = baseWalkSpeed
+                end
+                if hum.JumpPower and hum.JumpPower < baseJumpPower then
+                    hum.JumpPower = baseJumpPower
+                end
+                for _, key in ipairs({"Stamina", "Energy", "Fatigue"}) do
+                    local attr = hum:GetAttribute(key)
+                    if type(attr) == "number" then
+                        hum:SetAttribute(key, key == "Fatigue" and 0 or 100)
+                    end
+                end
+                for _, obj in ipairs(LP.Character:GetDescendants()) do
+                    if obj:IsA("NumberValue") then
+                        local n = string.lower(obj.Name)
+                        if n:find("stamina") or n:find("energy") then
+                            obj.Value = 100
+                        elseif n:find("fatigue") then
+                            obj.Value = 0
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ================= 自瞄 =================
+local function getClosestToCrosshair()
+    local center = Camera.ViewportSize / 2
+    local closestPart, predictedPos = nil, nil
+    local shortestDist = Config.FOV
+
+    local function checkTarget(model, isWhite)
+        if isWhite or not model then return end
+        if Config.TeamCheck and isTeammate(model) then return end
+        local hum = model:FindFirstChildOfClass("Humanoid")
+        local part = resolveAimPart(model)
+        local hrp = model:FindFirstChild("HumanoidRootPart")
+        if not (hum and hum.Health > 0 and part) then return end
+
+        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+        if not onScreen then return end
+        local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+        if dist >= shortestDist then return end
+
+        local visible = true
+        if Config.WallCheck then
+            local rp = RaycastParams.new()
+            rp.FilterDescendantsInstances = {LP.Character, model}
+            rp.FilterType = Enum.RaycastFilterType.Exclude
+            rp.IgnoreWater = true
+            if workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, rp) then
+                visible = false
+            end
+        end
+        if not visible then return end
+
+        shortestDist = dist
+        closestPart = part
+        if Config.Prediction and hrp then
+            local travelTime = (part.Position - Camera.CFrame.Position).Magnitude / Config.BulletSpeed
+            predictedPos = part.Position + hrp.AssemblyLinearVelocity * travelTime * Config.PredictMultiplier
+        else
+            predictedPos = part.Position
+        end
+    end
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and p.Character then checkTarget(p.Character, isWhitelisted(p)) end
+    end
+    for _, npc in ipairs(NPCCache) do
+        if npc and npc.Parent then checkTarget(npc, isWhitelisted(npc)) end
+    end
+    return closestPart, predictedPos
+end
+
+addConnection(RunService.RenderStepped:Connect(function(dt)
+    if isUnloaded or not Config.Enabled then return end
+    local target, aimPos = getClosestToCrosshair()
+    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+    if not (target and aimPos) then return end
+
+    local desired = CFrame.lookAt(Camera.CFrame.Position, aimPos)
+    local alpha = math.clamp(Config.AimSmooth or 1, 0.05, 1)
+    Camera.CFrame = Camera.CFrame:Lerp(desired, alpha)
+
+    if Config.BodyLock and hrp then
+        local cur = hrp.Position
+        local bodyTarget = CFrame.lookAt(cur, Vector3.new(aimPos.X, cur.Y, aimPos.Z))
+        hrp.CFrame = hrp.CFrame:Lerp(bodyTarget, 0.15)
+    end
+end))
+
+-- ================= 启动 =================
+task.defer(function()
+    task.wait(2)
+    local id = getTeamId(LP)
+    if id then
+        local kind = id:match("^([^:]+):") or "?"
+        TeamStatusLabel.Text = "队伍系统: " .. kind
+    else
+        TeamStatusLabel.Text = "队伍系统: 未检测到"
+    end
+    print("[AimAssist] 队伍系统:", id or "无")
+end)
+
+updateFovUI()
+RefreshWhitelistUI()
+print("[停电:重生 适配完整版] 已注入。")
