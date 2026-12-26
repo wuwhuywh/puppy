@@ -1,4 +1,4 @@
--- [整合碰撞箱完整版] 顶部拖动空白 + 右侧缩小开关 + 白名单ZIndex修复 + 多队伍 + ESP + 自瞄 + 头部碰撞箱
+-- [完整版] 顶部拖动空白 + 右上角缩小开关 + 白名单ZIndex修复 + 多队伍 + ESP(含距离调节) + 自瞄
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -11,9 +11,8 @@ local LP = Players.LocalPlayer
 
 local Config = {
     Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
-    ESP = false, FOV = 150, BulletSpeed = 1000, Prediction = true,
-    PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
-    Hitbox = false, HitboxPart = "Head", HitboxSize = Vector3.new(7, 7, 7)
+    ESP = false, ESPMaxDistance = 300, FOV = 150, BulletSpeed = 1000, Prediction = true,
+    PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true
 }
 
 -- ================= 队伍系统 Adapter =================
@@ -109,70 +108,6 @@ end
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
-local hitboxCache = {}
-
--- ================= 碰撞箱核心函数 =================
-local function applyHitbox(part)
-    if not Config.Hitbox or hitboxCache[part] then return end
-    hitboxCache[part] = {
-        Size = part.Size,
-        Transparency = part.Transparency,
-        CanCollide = part.CanCollide,
-    }
-    part.Size = Config.HitboxSize
-    part.Transparency = 0.6
-    part.CanCollide = false
-end
-
-local function cleanupHitbox(part)
-    local d = hitboxCache[part]
-    if not d then return end
-    part.Size = d.Size
-    part.Transparency = d.Transparency
-    part.CanCollide = d.CanCollide
-    hitboxCache[part] = nil
-end
-
-local function cleanupAllHitboxes()
-    for part in pairs(hitboxCache) do
-        cleanupHitbox(part)
-    end
-end
-
-local function shouldSkipHitbox(model)
-    if Players:GetPlayerFromCharacter(model) == LP then return true end
-    if isWhitelisted(model) then return true end
-    if Config.TeamCheck and isTeammate(model) then return true end
-    return false
-end
-
--- 碰撞箱扫描循环
-task.spawn(function()
-    while not isUnloaded do
-        task.wait(0.5)
-        if Config.Hitbox then
-            for _, obj in ipairs(workspace:GetDescendants()) do
-                if obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") then
-                    local head = obj:FindFirstChild(Config.HitboxPart)
-                    if head then
-                        if shouldSkipHitbox(obj) then
-                            cleanupHitbox(head)
-                        else
-                            applyHitbox(head)
-                        end
-                    end
-                end
-            end
-        end
-    end
-end)
-
--- 角色移除时清理
-addConnection(LP.CharacterAdded:Connect(function(char)
-    addConnection(char.DescendantRemoving:Connect(function(desc)
-        if desc:IsA("BasePart") then cleanupHitbox(desc) end
-    end))
-end))
 
 -- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
@@ -226,10 +161,11 @@ TargetDisplay.ZIndex = 21
 TargetDisplay.Parent = TargetFrame
 
 local Panel = Instance.new("Frame")
-Panel.Size = UDim2.new(0, 240, 0, 360)
-Panel.Position = UDim2.new(1, -260, 0.15, 0)
+Panel.Size = UDim2.new(0, 240, 0, 320)
+Panel.Position = UDim2.new(1, -290, 0.2, 0)
 Panel.BackgroundTransparency = 1
 Panel.ClipsDescendants = false
+Panel.ZIndex = 30
 Panel.Parent = ScreenGui
 
 local BgFrame = Instance.new("Frame")
@@ -288,8 +224,8 @@ UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 
 local MinBtn = Instance.new("TextButton", Panel)
 MinBtn.Size = UDim2.new(0, 30, 0, 30)
-MinBtn.AnchorPoint = Vector2.new(0, 0.5)
-MinBtn.Position = UDim2.new(1, 4, 0.5, 0)
+MinBtn.AnchorPoint = Vector2.new(0, 0)
+MinBtn.Position = UDim2.new(1, -34, 0, 2)
 MinBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
 MinBtn.Text = "-"
 MinBtn.TextColor3 = Color3.new(1, 1, 1)
@@ -316,84 +252,7 @@ BallBtn.ZIndex = 10
 BallBtn.Parent = ScreenGui
 Instance.new("UICorner", BallBtn).CornerRadius = UDim.new(1, 0)
 
-local NameBox
-
--- ================= 拖拽 & 点击 =================
-local dragging, dragStart, startPos, dragDistance = false, nil, nil, 0
-local currentTouchedBtn, draggingGui = nil, nil
-
-local function isPointInGui(gui, point)
-    if not gui or not gui.Parent then return false end
-    local cur = gui
-    while cur and cur ~= ScreenGui do
-        if cur:IsA("GuiObject") and not cur.Visible then return false end
-        cur = cur.Parent
-    end
-    local pos, size = gui.AbsolutePosition, gui.AbsoluteSize
-    return point.X >= pos.X and point.X <= pos.X + size.X
-       and point.Y >= pos.Y and point.Y <= pos.Y + size.Y
-end
-
-addConnection(UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if gameProcessed then return end
-    if input.UserInputType ~= Enum.UserInputType.MouseButton1
-       and input.UserInputType ~= Enum.UserInputType.Touch then return end
-    if UserInputService:GetFocusedTextBox() then return end
-
-    local point = input.Position
-    if isPointInGui(Panel, point) or isPointInGui(BallBtn, point)
-       or isPointInGui(TargetFrame, point) or isPointInGui(MinBtn, point) then
-        if NameBox and isPointInGui(NameBox, point) then return end
-        dragging = true
-        dragStart = point
-        dragDistance = 0
-        currentTouchedBtn = nil
-        if isPointInGui(MinBtn, point) then
-            draggingGui = nil
-        elseif isPointInGui(DragBar, point) then
-            draggingGui = Panel
-        elseif isPointInGui(BallBtn, point) then
-            draggingGui = BallBtn
-        elseif isPointInGui(TargetFrame, point) then
-            draggingGui = TargetFrame
-        else
-            draggingGui = nil
-        end
-        if draggingGui then startPos = draggingGui.Position end
-        for _, data in ipairs(ButtonRegistry) do
-            if isPointInGui(data.btn, point) then
-                currentTouchedBtn = data
-                break
-            end
-        end
-    end
-end))
-
-addConnection(UserInputService.InputChanged:Connect(function(input)
-    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch) then
-        local delta = input.Position - dragStart
-        dragDistance = math.abs(delta.X) + math.abs(delta.Y)
-        if draggingGui then
-            draggingGui.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X,
-                startPos.Y.Scale, startPos.Y.Offset + delta.Y)
-        end
-    end
-end))
-
-addConnection(UserInputService.InputEnded:Connect(function(input)
-    if input.UserInputType ~= Enum.UserInputType.MouseButton1
-       and input.UserInputType ~= Enum.UserInputType.Touch then return end
-    if dragging then
-        dragging = false
-        if dragDistance < 10 and currentTouchedBtn then
-            currentTouchedBtn.callback()
-        end
-        currentTouchedBtn = nil
-        draggingGui = nil
-    end
-end))
-
+-- ================= 按钮注册表 =================
 local function registerButton(btn, callback)
     btn.Active = false
     table.insert(ButtonRegistry, {btn = btn, callback = callback})
@@ -449,105 +308,78 @@ local function createToggle(labelText, initialValue, callback)
     Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
 
     local state = initialValue
-    local btnObj = registerButton(toggleBtn, function()
+    registerButton(toggleBtn, function()
         state = not state
         local ti = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
         TweenService:Create(toggleBtn, ti, {BackgroundColor3 = state and Color3.fromRGB(0, 170, 0) or Color3.fromRGB(60, 60, 60)}):Play()
         TweenService:Create(knob, ti, {Position = state and UDim2.new(0, 22, 0, 2) or UDim2.new(0, 2, 0, 2)}):Play()
         callback(state)
     end)
-    return { set = function(v)
-        state = v
-        local ti = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-        TweenService:Create(toggleBtn, ti, {BackgroundColor3 = v and Color3.fromRGB(0, 170, 0) or Color3.fromRGB(60, 60, 60)}):Play()
-        TweenService:Create(knob, ti, {Position = v and UDim2.new(0, 22, 0, 2) or UDim2.new(0, 2, 0, 2)}):Play()
-    end }
 end
 
 createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
 createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
 createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
 createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end)
+
+-- ===== ESP 距离调节 =====
+local ESPDistContainer = Instance.new("Frame")
+ESPDistContainer.Size = UDim2.new(1, 0, 0, 30)
+ESPDistContainer.BackgroundTransparency = 1
+ESPDistContainer.LayoutOrder = getNewOrder()
+ESPDistContainer.Parent = MainScroll
+
+local ESPDistLabel = Instance.new("TextLabel", ESPDistContainer)
+ESPDistLabel.Size = UDim2.new(0, 120, 1, 0)
+ESPDistLabel.BackgroundTransparency = 1
+ESPDistLabel.Text = "ESP距离: " .. Config.ESPMaxDistance
+ESPDistLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+ESPDistLabel.TextXAlignment = Enum.TextXAlignment.Left
+ESPDistLabel.Font = Enum.Font.GothamBold
+ESPDistLabel.TextSize = 14
+
+local ESPMinusBtn = Instance.new("TextButton", ESPDistContainer)
+ESPMinusBtn.Size = UDim2.new(0, 35, 0, 28)
+ESPMinusBtn.Position = UDim2.new(1, -85, 0, 1)
+ESPMinusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+ESPMinusBtn.Text = "-"
+ESPMinusBtn.TextColor3 = Color3.new(1, 1, 1)
+ESPMinusBtn.TextSize = 20
+ESPMinusBtn.Font = Enum.Font.GothamBold
+Instance.new("UICorner", ESPMinusBtn).CornerRadius = UDim.new(0, 6)
+
+local ESPPlusBtn = Instance.new("TextButton", ESPDistContainer)
+ESPPlusBtn.Size = UDim2.new(0, 45, 0, 28)
+ESPPlusBtn.Position = UDim2.new(1, -45, 0, 1)
+ESPPlusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+ESPPlusBtn.Text = "+"
+ESPPlusBtn.TextColor3 = Color3.new(1, 1, 1)
+ESPPlusBtn.TextSize = 20
+ESPPlusBtn.Font = Enum.Font.GothamBold
+Instance.new("UICorner", ESPPlusBtn).CornerRadius = UDim.new(0, 6)
+
+registerButton(ESPMinusBtn, function()
+    Config.ESPMaxDistance = math.max(50, Config.ESPMaxDistance - 50)
+    ESPDistLabel.Text = "ESP距离: " .. Config.ESPMaxDistance
+end)
+registerButton(ESPPlusBtn, function()
+    Config.ESPMaxDistance = math.min(5000, Config.ESPMaxDistance + 50)
+    ESPDistLabel.Text = "ESP距离: " .. Config.ESPMaxDistance
+end)
+
 createToggle("自动预判", Config.Prediction, function(v) Config.Prediction = v end)
+createToggle("身体锁定", Config.BodyLock, function(v) Config.BodyLock = v end)
 createToggle("显示目标框", Config.ShowTargetUI, function(v)
     Config.ShowTargetUI = v
     TargetFrame.Visible = v
 end)
 
--- 碰撞箱开关
-local hitboxToggle = createToggle("碰撞箱", Config.Hitbox, function(v)
-    Config.Hitbox = v
-    if not v then cleanupAllHitboxes() end
-end)
-
--- ================= 碰撞箱大小控件 =================
-local HitboxSizeContainer = Instance.new("Frame")
-HitboxSizeContainer.Size = UDim2.new(1, 0, 0, 30)
-HitboxSizeContainer.BackgroundTransparency = 1
-HitboxSizeContainer.LayoutOrder = getNewOrder()
-HitboxSizeContainer.Parent = MainScroll
-
-local HitboxSizeLabel = Instance.new("TextLabel", HitboxSizeContainer)
-HitboxSizeLabel.Size = UDim2.new(0, 120, 1, 0)
-HitboxSizeLabel.BackgroundTransparency = 1
-HitboxSizeLabel.Text = "碰撞箱大小: " .. math.floor(Config.HitboxSize.X)
-HitboxSizeLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
-HitboxSizeLabel.TextXAlignment = Enum.TextXAlignment.Left
-HitboxSizeLabel.Font = Enum.Font.GothamBold
-HitboxSizeLabel.TextSize = 14
-
-local HBMinus = Instance.new("TextButton", HitboxSizeContainer)
-HBMinus.Size = UDim2.new(0, 35, 0, 28)
-HBMinus.Position = UDim2.new(1, -85, 0, 1)
-HBMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-HBMinus.Text = "-"
-HBMinus.TextColor3 = Color3.new(1, 1, 1)
-HBMinus.TextSize = 20
-HBMinus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", HBMinus).CornerRadius = UDim.new(0, 6)
-
-local HBPlus = Instance.new("TextButton", HitboxSizeContainer)
-HBPlus.Size = UDim2.new(0, 45, 0, 28)
-HBPlus.Position = UDim2.new(1, -45, 0, 1)
-HBPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-HBPlus.Text = "+"
-HBPlus.TextColor3 = Color3.new(1, 1, 1)
-HBPlus.TextSize = 20
-HBPlus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", HBPlus).CornerRadius = UDim.new(0, 6)
-
-local function setHitboxSize(newSize)
-    newSize = math.clamp(math.floor(newSize), 1, 30)
-    Config.HitboxSize = Vector3.new(newSize, newSize, newSize)
-    HitboxSizeLabel.Text = "碰撞箱大小: " .. newSize
-    if Config.Hitbox then cleanupAllHitboxes() end
-end
-
-registerButton(HBMinus, function() setHitboxSize(Config.HitboxSize.X - 1) end)
-registerButton(HBPlus, function() setHitboxSize(Config.HitboxSize.X + 1) end)
-
--- 快捷键：RightControl 切换碰撞箱
-addConnection(UserInputService.InputBegan:Connect(function(input, gpe)
-    if gpe then return end
-    if input.KeyCode == Enum.KeyCode.RightControl then
-        local nv = not Config.Hitbox
-        Config.Hitbox = nv
-        if hitboxToggle and hitboxToggle.set then hitboxToggle.set(nv) end
-        if not nv then cleanupAllHitboxes() end
-        print("[Hitbox] " .. (nv and "ON" or "OFF"))
-    end
-end))
-
 -- ================= R6/R15 Part 解析 =================
 local function resolveAimPart(model)
     if not model then return nil end
-    if Config.AimPart == "Chest" then
-        return model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
-            or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
-    else
-        return model:FindFirstChild("Head") or model:FindFirstChild("UpperTorso")
-            or model:FindFirstChild("Torso") or model:FindFirstChild("HumanoidRootPart")
-    end
+    return model:FindFirstChild(Config.AimPart)
+        or model:FindFirstChild("Head")
+        or model:FindFirstChild("HumanoidRootPart")
 end
 
 -- ================= 面板其余控件 =================
@@ -597,13 +429,47 @@ registerButton(PlusBtn, function()
     updateFovUI()
 end)
 
+local AimPartContainer = Instance.new("Frame")
+AimPartContainer.Size = UDim2.new(1, 0, 0, 30)
+AimPartContainer.BackgroundTransparency = 1
+AimPartContainer.LayoutOrder = getNewOrder()
+AimPartContainer.Parent = MainScroll
+
+local AimPartLabel = Instance.new("TextLabel", AimPartContainer)
+AimPartLabel.Size = UDim2.new(0, 80, 1, 0)
+AimPartLabel.BackgroundTransparency = 1
+AimPartLabel.Text = "瞄准部位"
+AimPartLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+AimPartLabel.TextXAlignment = Enum.TextXAlignment.Left
+AimPartLabel.Font = Enum.Font.GothamBold
+AimPartLabel.TextSize = 14
+
+local AimPartBtn = Instance.new("TextButton", AimPartContainer)
+AimPartBtn.Size = UDim2.new(0, 130, 0, 24)
+AimPartBtn.Position = UDim2.new(1, -130, 0.5, -12)
+AimPartBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 255)
+AimPartBtn.Text = Config.AimPart
+AimPartBtn.TextColor3 = Color3.new(1, 1, 1)
+AimPartBtn.TextSize = 13
+AimPartBtn.Font = Enum.Font.GothamBold
+AimPartBtn.AutoButtonColor = false
+Instance.new("UICorner", AimPartBtn).CornerRadius = UDim.new(0, 6)
+
+local AimParts = {"Head", "Torso", "HumanoidRootPart"}
+registerButton(AimPartBtn, function()
+    local idx = table.find(AimParts, Config.AimPart) or 1
+    idx = idx % #AimParts + 1
+    Config.AimPart = AimParts[idx]
+    AimPartBtn.Text = Config.AimPart
+end)
+
 local NameInputContainer = Instance.new("Frame")
 NameInputContainer.Size = UDim2.new(1, 0, 0, 30)
 NameInputContainer.BackgroundTransparency = 1
 NameInputContainer.LayoutOrder = getNewOrder()
 NameInputContainer.Parent = MainScroll
 
-NameBox = Instance.new("TextBox", NameInputContainer)
+local NameBox = Instance.new("TextBox", NameInputContainer)
 NameBox.Size = UDim2.new(1, -55, 1, 0)
 NameBox.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
 NameBox.TextColor3 = Color3.new(1, 1, 1)
@@ -612,7 +478,6 @@ NameBox.PlaceholderColor3 = Color3.fromRGB(150, 150, 150)
 NameBox.Text = ""
 NameBox.Font = Enum.Font.Gotham
 NameBox.TextSize = 13
-NameBox.ZIndex = 3
 Instance.new("UICorner", NameBox).CornerRadius = UDim.new(0, 6)
 
 local AddBtn = Instance.new("TextButton", NameInputContainer)
@@ -623,7 +488,6 @@ AddBtn.Text = "添加"
 AddBtn.TextColor3 = Color3.new(1, 1, 1)
 AddBtn.TextSize = 13
 AddBtn.Font = Enum.Font.GothamBold
-AddBtn.ZIndex = 3
 Instance.new("UICorner", AddBtn).CornerRadius = UDim.new(0, 6)
 
 local AimButtonsContainer = Instance.new("Frame")
@@ -639,7 +503,6 @@ AimAddBtn.Text = "准心加白"
 AimAddBtn.TextColor3 = Color3.new(1, 1, 1)
 AimAddBtn.TextSize = 13
 AimAddBtn.Font = Enum.Font.GothamBold
-AimAddBtn.ZIndex = 3
 Instance.new("UICorner", AimAddBtn).CornerRadius = UDim.new(0, 6)
 
 local AimRemoveBtn = Instance.new("TextButton", AimButtonsContainer)
@@ -650,9 +513,89 @@ AimRemoveBtn.Text = "准心移除"
 AimRemoveBtn.TextColor3 = Color3.new(1, 1, 1)
 AimRemoveBtn.TextSize = 13
 AimRemoveBtn.Font = Enum.Font.GothamBold
-AimRemoveBtn.ZIndex = 3
 Instance.new("UICorner", AimRemoveBtn).CornerRadius = UDim.new(0, 6)
 
+-- ================= 拖拽 & 点击 =================
+local dragging, dragStart, startPos, dragDistance = false, nil, nil, 0
+local currentTouchedBtn, draggingGui = nil, nil
+
+local function isPointInGui(gui, point)
+    if not gui then return false end
+    local cur = gui
+    while cur and cur ~= ScreenGui do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        cur = cur.Parent
+    end
+    local pos, size = gui.AbsolutePosition, gui.AbsoluteSize
+    return point.X >= pos.X and point.X <= pos.X + size.X
+       and point.Y >= pos.Y and point.Y <= pos.Y + size.Y
+end
+
+addConnection(UserInputService.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+       and input.UserInputType ~= Enum.UserInputType.Touch then return end
+    local point = input.Position
+    if isPointInGui(Panel, point) or isPointInGui(BallBtn, point)
+       or isPointInGui(TargetFrame, point) or isPointInGui(MinBtn, point) then
+        if isPointInGui(NameBox, point) then return end
+        dragging = true
+        dragStart = point
+        dragDistance = 0
+        currentTouchedBtn = nil
+        if isPointInGui(MinBtn, point) then
+            draggingGui = nil
+        elseif isPointInGui(DragBar, point) then
+            draggingGui = Panel
+        elseif isPointInGui(BallBtn, point) then
+            draggingGui = BallBtn
+        elseif isPointInGui(TargetFrame, point) then
+            draggingGui = TargetFrame
+        else
+            draggingGui = nil
+        end
+        if draggingGui then startPos = draggingGui.Position end
+        for _, data in ipairs(ButtonRegistry) do
+            if isPointInGui(data.btn, point) then
+                currentTouchedBtn = data
+                break
+            end
+        end
+    end
+end))
+
+addConnection(UserInputService.InputChanged:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+        or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        dragDistance = math.abs(delta.X) + math.abs(delta.Y)
+        if draggingGui then
+            local viewport = Camera.ViewportSize
+            local startAbsX = startPos.X.Scale * viewport.X + startPos.X.Offset
+            local startAbsY = startPos.Y.Scale * viewport.Y + startPos.Y.Offset
+            local newX = startAbsX + delta.X
+            local newY = startAbsY + delta.Y
+            local size = draggingGui.AbsoluteSize
+            newX = math.clamp(newX, -size.X + 40, viewport.X - 40)
+            newY = math.clamp(newY, -size.Y + 40, viewport.Y - 40)
+            draggingGui.Position = UDim2.new(0, newX, 0, newY)
+        end
+    end
+end))
+
+addConnection(UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+       and input.UserInputType ~= Enum.UserInputType.Touch then return end
+    if dragging then
+        dragging = false
+        if dragDistance < 10 and currentTouchedBtn then
+            currentTouchedBtn.callback()
+        end
+        currentTouchedBtn = nil
+        draggingGui = nil
+    end
+end))
+
+-- ================= 白名单 UI =================
 local WhitelistContainer = Instance.new("Frame")
 WhitelistContainer.Size = UDim2.new(1, 0, 0, 0)
 WhitelistContainer.AutomaticSize = Enum.AutomaticSize.Y
@@ -684,11 +627,11 @@ TeamStatusLabel.LayoutOrder = getNewOrder()
 TeamStatusLabel.ZIndex = 3
 TeamStatusLabel.Parent = MainScroll
 
--- ================= 白名单 UI 刷新 =================
 local function RefreshWhitelistUI()
     for _, child in ipairs(WhitelistContainer:GetChildren()) do
         if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
     end
+
     local entries = {}
     for inst, v in pairs(Whitelist) do
         if v and inst and inst.Parent then table.insert(entries, inst) end
@@ -696,6 +639,7 @@ local function RefreshWhitelistUI()
     table.sort(entries, function(a, b)
         return getEntityName(a):lower() < getEntityName(b):lower()
     end)
+
     if #entries == 0 then
         local emptyLabel = Instance.new("TextLabel", WhitelistContainer)
         emptyLabel.Size = UDim2.new(1, 0, 0, 25)
@@ -708,6 +652,7 @@ local function RefreshWhitelistUI()
         emptyLabel.Parent = WhitelistContainer
         return
     end
+
     for i, inst in ipairs(entries) do
         local label = getEntityName(inst)
         if not inst:IsA("Player") then label = label .. " [NPC]" end
@@ -777,7 +722,6 @@ local function getTargetOnCrosshairIgnoreWalls()
     local fallbackInst, fallbackDist = nil, Config.FOV
 
     local function checkModel(model)
-        if not model or not model.Parent then return end
         local hum = model:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then return end
         local p = Players:GetPlayerFromCharacter(model)
@@ -852,17 +796,14 @@ UnloadBtn.TextColor3 = Color3.new(1, 1, 1)
 UnloadBtn.TextSize = 14
 UnloadBtn.Font = Enum.Font.GothamBold
 UnloadBtn.LayoutOrder = getNewOrder()
-UnloadBtn.ZIndex = 3
 Instance.new("UICorner", UnloadBtn).CornerRadius = UDim.new(0, 6)
 
 local function UnloadAim()
     isUnloaded = true
     Config.Enabled = false
     Config.ESP = false
-    Config.Hitbox = false
-    cleanupAllHitboxes()
     for _, hl in pairs(activeHighlights) do
-        if hl and hl.Parent then hl:Destroy() end
+        if hl and hl.Parent then pcall(function() hl:Destroy() end) end
     end
     activeHighlights = {}
     for _, conn in pairs(Connections) do pcall(function() conn:Disconnect() end) end
@@ -878,23 +819,61 @@ getgenv().UnloadAim = UnloadAim
 -- ================= NPC 扫描 =================
 task.spawn(function()
     while not isUnloaded do
-        local newCache = {}
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj:IsA("Model") and obj ~= LP.Character then
+        local newCache, seen = {}, {}
+        local function tryAdd(obj)
+            if not obj or seen[obj] or obj == LP.Character then return end
+            seen[obj] = true
+            if obj:IsA("Model") then
                 local hum = obj:FindFirstChildOfClass("Humanoid")
                 if hum and hum.Health > 0 and not Players:GetPlayerFromCharacter(obj) then
                     table.insert(newCache, obj)
                 end
             end
         end
+        for _, child in ipairs(workspace:GetChildren()) do
+            tryAdd(child)
+            if child:IsA("Folder") or child:IsA("Model") then
+                for _, sub in ipairs(child:GetChildren()) do
+                    tryAdd(sub)
+                    if sub:IsA("Folder") then
+                        for _, sub2 in ipairs(sub:GetChildren()) do
+                            tryAdd(sub2)
+                        end
+                    end
+                end
+            end
+        end
+        for _, tagged in ipairs(CollectionService:GetTagged("NPC")) do
+            tryAdd(tagged)
+        end
         NPCCache = newCache
-        task.wait(1.5)
+        task.wait(2)
     end
 end)
 
--- ================= ESP =================
+-- ================= ESP（含距离过滤） =================
+local function isWithinESPDistance(model)
+    if Config.ESPMaxDistance <= 0 then return true end
+    local lpChar = LP.Character
+    local myRoot = lpChar and lpChar:FindFirstChild("HumanoidRootPart")
+    if not myRoot then return true end
+    local targetRoot = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
+    if not targetRoot then return true end
+    return (myRoot.Position - targetRoot.Position).Magnitude <= Config.ESPMaxDistance
+end
+
+local function removeESP(model)
+    local hl = model and model:FindFirstChild("BrutalESP")
+    if hl and hl.Parent then pcall(function() hl:Destroy() end) end
+    if model then activeHighlights[model] = nil end
+end
+
 local function applyESP(model, isWhite)
     if not model or not model.Parent then return end
+    if not isWithinESPDistance(model) then
+        removeESP(model)
+        return
+    end
     local hl = model:FindFirstChild("BrutalESP")
     if not hl then
         hl = Instance.new("Highlight")
@@ -932,10 +911,10 @@ task.spawn(function()
                 if npc and npc.Parent then applyESP(npc, isWhitelisted(npc)) end
             end
         else
-            for model in pairs(activeHighlights) do
-                if activeHighlights[model] then activeHighlights[model]:Destroy() end
-                activeHighlights[model] = nil
+            for _, hl in pairs(activeHighlights) do
+                if hl and hl.Parent then pcall(function() hl:Destroy() end) end
             end
+            activeHighlights = {}
         end
     end
 end)
@@ -962,7 +941,9 @@ local function getClosestToCrosshair()
         local visible = true
         if Config.WallCheck then
             local rp = RaycastParams.new()
-            rp.FilterDescendantsInstances = {LP.Character, model}
+            local filter = {model}
+            if LP.Character then table.insert(filter, LP.Character) end
+            rp.FilterDescendantsInstances = filter
             rp.FilterType = Enum.RaycastFilterType.Exclude
             rp.IgnoreWater = true
             if workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, rp) then
@@ -1017,4 +998,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[碰撞箱整合版] 已注入。RightControl 可快速开关碰撞箱。")
+print("[右上角缩小版] 已注入。")
