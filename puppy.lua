@@ -1,59 +1,123 @@
--- [移动端适配 + 性能优化整合版]
+-- [合并版] AimAssist + 性能优化器
+-- 死亡清理/自定义死亡判定/顶部拖动/缩小开关/白名单/自身HP/ESP血条/透视折叠
+-- /部位切换/交互加速/夜视/距离控制/碰撞箱/预判/重力补偿
+-- + 全量性能优化（全局阴影/后处理/地形/VFX/光源/远处阴影/Billboard/贴花/SurfaceAppearance/角色细节）
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local UserInputService = game:GetService("UserInputService")
-local TweenService = game:GetService("TweenService")
+local Players           = game:GetService("Players")
+local RunService        = game:GetService("RunService")
+local UserInputService  = game:GetService("UserInputService")
+local TweenService      = game:GetService("TweenService")
 local CollectionService = game:GetService("CollectionService")
-local Lighting = game:GetService("Lighting")
-local Camera = workspace.CurrentCamera
-local LP = Players.LocalPlayer
+local Lighting          = game:GetService("Lighting")
+local Workspace         = workspace
+local Camera            = Workspace.CurrentCamera
+local LP                = Players.LocalPlayer
 
--- ============ 性能参数 ============
-local CONFIG = {
-    SCAN_CHUNK          = 500,   -- 分片扫描每片节点数
-    NPC_EVENT_BATCH     = 0.3,   -- DescendantAdded 批量消费间隔
-    NPC_REBUILD         = 1.0,   -- NPCCache 重建间隔
-    ESP_INTERVAL        = 0.25,  -- ESP 循环间隔
-    TARGET_UI_INTERVAL  = 0.15,  -- 目标框刷新
-    WL_REFRESH_DELAY    = 0.1,   -- 白名单 UI 节流
-}
-
+-- ================= AimAssist Config =================
 local Config = {
     Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
     ESP = true, FOV = 150, BulletSpeed = 1000, Prediction = false,
     PredictMode = "distance",
-    PredictMultiplier = 0.4, PredictMin = 0.4, PredictMax = 1.2,
-    PredictDistanceScale = 250, PredictGravity = false, BulletGravity = 196,
-    ShowTargetUI = false, TeamCheck = true, ShowSelfHP = true,
-    ShowESPHealth = true, QuickInteract = true, NightVision = false,
-    ESPDistance = 300, AimDistance = 300,
-    Hitbox = true, HitboxPart = "Head", HitboxSize = Vector3.new(7, 7, 7),
+    PredictMultiplier = 0.4,
+    PredictMin = 0.4,
+    PredictMax = 1.2,
+    PredictDistanceScale = 250,
+    PredictGravity = false,
+    BulletGravity = 196,
+    ShowTargetUI = false, TeamCheck = true,
+    ShowSelfHP = true,
+    ShowESPHealth = true,
+    QuickInteract = true,
+    NightVision = false,
+    ESPDistance = 300,
+    AimDistance = 300,
+    Hitbox = true,
+    HitboxPart = "Head",
+    HitboxSize = Vector3.new(7, 7, 7),
 }
 
--- ============ 分片扫描工具 ============
-local function chunkedScan(root, visitor)
-    local stack = { root }
-    local count = 0
-    while #stack > 0 and not isUnloaded do
-        local node = table.remove(stack)
-        local ok, children = pcall(function() return node:GetChildren() end)
-        if ok then
-            for _, child in ipairs(children) do
-                table.insert(stack, child)
-                visitor(child)
-                count += 1
-                if count >= CONFIG.SCAN_CHUNK then
-                    count = 0
-                    task.wait()
-                end
-            end
-        end
-    end
-end
+-- ================= 性能优化 Config =================
+local PERF = {
+    SCAN_CHUNK       = 220,
+    UPDATE_INTERVAL  = 0.8,
+    QUEUE_BATCH      = 150,
 
--- ============ 队伍系统 Adapter ============
+    CULL_VFX_DIST    = 65,
+    CULL_LIGHT_DIST  = 60,
+    CULL_SHADOW_DIST = 85,
+    CULL_ANIM_DIST   = 95,
+    CULL_CHAR_DETAIL_DIST = 85,
+    CULL_BILLBOARD_DIST = 75,
+    CULL_TEX_DIST    = 125,
+}
+local PerfState = {
+    MASTER        = true,
+    GLOBAL_SHADOW = true,
+    POST_FX       = true,
+    TERRAIN       = true,
+    VFX           = true,
+    LIGHT         = true,
+    SHADOW        = true,
+    BILLBOARD     = true,
+    DECAL         = true,
+    SURFACE       = true,
+    CHAR_DETAIL   = true,
+}
+local PERF_TOGGLE_ORDER = {
+    "GLOBAL_SHADOW","POST_FX","TERRAIN","VFX","LIGHT",
+    "SHADOW","BILLBOARD","DECAL","SURFACE","CHAR_DETAIL",
+}
+local PERF_LABELS = {
+    MASTER        = "总开关",
+    GLOBAL_SHADOW = "全局阴影",
+    POST_FX       = "后处理特效",
+    TERRAIN       = "地形装饰",
+    VFX           = "粒子特效",
+    LIGHT         = "局部光源",
+    SHADOW        = "远处阴影",
+    BILLBOARD     = "名称/血条",
+    DECAL         = "贴花纹理",
+    SURFACE       = "PBR 材质",
+    CHAR_DETAIL   = "角色细节",
+}
+
+-- ================= 连接 / 状态 =================
+local Connections = {}
+local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+local function addConnection(c) table.insert(Connections, c) end
+local function safeSet(inst, prop, value) pcall(function() inst[prop] = value end) end
+local function weak() return setmetatable({}, {__mode = "k"}) end
+
+-- 优化器快照表（弱键，避免长对局膨胀）
+local origVFX          = weak()
+local origLight        = weak()
+local origShadow       = weak()
+local origBillboard    = weak()
+local origAnimate      = weak()
+local origDecalTex     = weak()
+local origDecalT       = weak()
+local origSurfaceParent= weak()
+local origAccParent    = weak()
+
+local origLighting = {
+    GlobalShadows = nil,
+    ShadowSoftness = nil,
+    EnvironmentDiffuseScale = nil,
+    EnvironmentSpecularScale = nil,
+    FogEnd = nil,
+    Brightness = nil,
+    Ambient = nil,
+    OutdoorAmbient = nil,
+    ClockTime = nil,
+    PostFx = weak(),
+    Terrain = nil,
+    TerrainWater = {},
+}
+local lightingSnapshotted = false
+local nvCC = nil  -- NightVision ColorCorrectionEffect，统一排除
+
+-- ================= 队伍 Adapter（原样） =================
 local function asPlayer(inst)
     if not inst or typeof(inst) ~= "Instance" then return nil end
     if inst:IsA("Player") then return inst end
@@ -96,7 +160,6 @@ local TeamAdapters = {
         return nil
     end,
 }
-
 local function getTeamId(inst)
     if not inst then return nil end
     for _, adapter in ipairs(TeamAdapters) do
@@ -105,8 +168,7 @@ local function getTeamId(inst)
     end
     return nil
 end
-
-local teamCache = setmetatable({}, {__mode = "k"})
+local teamCache = weak()
 local function isTeammate(inst)
     if not inst then return false end
     local now = os.clock()
@@ -122,8 +184,8 @@ local function isTeammate(inst)
     return result
 end
 
--- ============ 存活判定（0.15s 缓存） ============
-local aliveCache = setmetatable({}, {__mode = "k"})
+-- ================= 存活判定 =================
+local aliveCache = weak()
 local function isEntityAlive(model)
     if not model or not model.Parent then return false end
     local now = os.clock()
@@ -164,70 +226,41 @@ local function isEntityAlive(model)
             end
         end
     end
-
     aliveCache[model] = {t = now, alive = alive}
     return alive
 end
 
--- ============ 白名单 ============
-local Whitelist = setmetatable({}, {__mode = "k"})
-
+-- ================= 白名单 =================
+local Whitelist = weak()
 local function resolveEntity(inst)
     if not inst or typeof(inst) ~= "Instance" then return nil end
     if inst:IsA("Player") then return inst end
-    if inst:IsA("Model") then
-        return Players:GetPlayerFromCharacter(inst) or inst
-    end
+    if inst:IsA("Model") then return Players:GetPlayerFromCharacter(inst) or inst end
     if inst:IsA("BasePart") then
         local model = inst:FindFirstAncestorOfClass("Model")
         if model then return Players:GetPlayerFromCharacter(model) or model end
     end
     return nil
 end
-
 local function getEntityName(inst)
     if not inst then return "?" end
     if typeof(inst) ~= "Instance" then return tostring(inst) end
-    if inst:IsA("Player") then
-        return (inst.DisplayName ~= "" and inst.DisplayName) or inst.Name
-    end
+    if inst:IsA("Player") then return (inst.DisplayName ~= "" and inst.DisplayName) or inst.Name end
     return inst.Name or tostring(inst)
 end
-
 local function isWhitelisted(inst)
     local ent = resolveEntity(inst)
     return ent ~= nil and Whitelist[ent] == true
 end
 
-local Connections = {}
-local function addConnection(c) table.insert(Connections, c) end
-local isUnloaded = false
-local activeHighlights = {}      -- model -> Highlight（缓存，避免 FindFirstChild）
-local espHealthBillboards = {}   -- model -> BillboardGui（缓存）
-local ButtonRegistry = {}
-local NPCCache = {}              -- 数组视图，外部遍历
-local NPCSet = setmetatable({}, {__mode = "k"}) -- 集合视图
-
--- ============ 白名单 UI 节流 ============
-local wlRefreshPending = false
-local function requestWLRefresh()
-    if wlRefreshPending then return end
-    wlRefreshPending = true
-    task.delay(CONFIG.WL_REFRESH_DELAY, function()
-        wlRefreshPending = false
-        if _G.__refreshWhitelistUI then _G.__refreshWhitelistUI() end
-    end)
-end
-
--- ============ ESP 血条清理（注册表版） ============
+-- cleanupESPHealth 提前定义
 local function cleanupESPHealth()
-    for model, bb in pairs(espHealthBillboards) do
-        if bb and bb.Parent then bb:Destroy() end
-        espHealthBillboards[model] = nil
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then d:Destroy() end
     end
 end
 
--- ============ 交互加速（事件驱动 + 分片首次扫描） ============
+-- ================= 交互加速 =================
 local function setInteractPrompt(prompt, enable)
     if enable then
         if prompt:GetAttribute("_QI_Hold") == nil then
@@ -246,28 +279,20 @@ local function setInteractPrompt(prompt, enable)
         end
     end
 end
-
 local function sweepInteract(enable)
-    chunkedScan(workspace, function(d)
-        if d:IsA("ProximityPrompt") then
-            setInteractPrompt(d, enable)
-        end
-    end)
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then setInteractPrompt(d, enable) end
+    end
 end
-
-addConnection(workspace.DescendantAdded:Connect(function(d)
+addConnection(Workspace.DescendantAdded:Connect(function(d)
     if Config.QuickInteract and d:IsA("ProximityPrompt") then
         task.defer(function() setInteractPrompt(d, true) end)
     end
 end))
+if Config.QuickInteract then task.defer(function() sweepInteract(true) end) end
 
-if Config.QuickInteract then
-    task.defer(function() sweepInteract(true) end)
-end
-
--- ============ 碰撞箱 ============
-local hitboxCache = setmetatable({}, {__mode = "k"})
-
+-- ================= 碰撞箱 =================
+local hitboxCache = weak()
 local function applyHitbox(part)
     if not Config.Hitbox or hitboxCache[part] then return end
     hitboxCache[part] = {
@@ -279,7 +304,6 @@ local function applyHitbox(part)
     part.Transparency = 0.6
     part.CanCollide = false
 end
-
 local function cleanupHitbox(part)
     local d = hitboxCache[part]
     if not d then return end
@@ -288,46 +312,96 @@ local function cleanupHitbox(part)
     part.CanCollide = d.CanCollide
     hitboxCache[part] = nil
 end
-
 local function cleanupAllHitboxes()
-    for part in pairs(hitboxCache) do
-        cleanupHitbox(part)
-    end
+    for part in pairs(hitboxCache) do cleanupHitbox(part) end
 end
-
 local function shouldSkipHitbox(model)
     if Players:GetPlayerFromCharacter(model) == LP then return true end
     if isWhitelisted(model) then return true end
     if Config.TeamCheck and isTeammate(model) then return true end
     return false
 end
-
 addConnection(LP.CharacterAdded:Connect(function(char)
     addConnection(char.DescendantRemoving:Connect(function(desc)
         if desc:IsA("BasePart") then cleanupHitbox(desc) end
     end))
 end))
 
--- ============ 夜视 ============
-local nvOriginals, nvCC = nil, nil
+-- ================= Light 快照 & 夜视 (统一入口) =================
+local function snapshotLighting()
+    if lightingSnapshotted then return end
+    lightingSnapshotted = true
+    origLighting.GlobalShadows            = Lighting.GlobalShadows
+    origLighting.ShadowSoftness           = Lighting.ShadowSoftness
+    origLighting.EnvironmentDiffuseScale  = Lighting.EnvironmentDiffuseScale
+    origLighting.EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale
+    origLighting.FogEnd                   = Lighting.FogEnd
+    origLighting.Brightness               = Lighting.Brightness
+    origLighting.Ambient                  = Lighting.Ambient
+    origLighting.OutdoorAmbient           = Lighting.OutdoorAmbient
+    origLighting.ClockTime                = Lighting.ClockTime
+    for _, inst in ipairs(Lighting:GetChildren()) do
+        if inst:IsA("PostEffect") and inst ~= nvCC and origLighting.PostFx[inst] == nil then
+            origLighting.PostFx[inst] = inst.Enabled
+        end
+    end
+    local terrain = Workspace:FindFirstChildOfClass("Terrain")
+    if terrain and origLighting.Terrain == nil then
+        origLighting.Terrain = terrain
+        origLighting.TerrainWater = {
+            Decoration       = terrain.Decoration,
+            WaterWaveSize    = terrain.WaterWaveSize,
+            WaterWaveSpeed   = terrain.WaterWaveSpeed,
+            WaterReflectance = terrain.WaterReflectance,
+        }
+    end
+end
+
+-- 统一派生 Lighting：NightVision 与优化器 GlobalShadow 都改 GlobalShadows/FogEnd，走此函数
+local function refreshGlobalLighting()
+    snapshotLighting()
+    local wantNoShadows = (PerfState.MASTER and PerfState.GLOBAL_SHADOW) or Config.NightVision
+    safeSet(Lighting, "GlobalShadows", (not wantNoShadows) and origLighting.GlobalShadows or false)
+
+    -- FogEnd：夜视抬高到极大，优化器压低到 140；两者都开时取「优化器」优先级
+    local baseFog = origLighting.FogEnd
+    if baseFog == nil then baseFog = 1000 end
+    local fogEnd = baseFog
+    if Config.NightVision then
+        fogEnd = math.max(fogEnd, 1e6)
+    end
+    if PerfState.MASTER and PerfState.GLOBAL_SHADOW then
+        fogEnd = math.min(fogEnd, 140)
+    end
+    safeSet(Lighting, "FogEnd", fogEnd)
+
+    -- 夜视独有：Brightness / Ambient / OutdoorAmbient
+    if Config.NightVision then
+        safeSet(Lighting, "Brightness",     2)
+        safeSet(Lighting, "Ambient",        Color3.fromRGB(140, 140, 140))
+        safeSet(Lighting, "OutdoorAmbient", Color3.fromRGB(140, 140, 140))
+    else
+        safeSet(Lighting, "Brightness",     origLighting.Brightness)
+        safeSet(Lighting, "Ambient",        origLighting.Ambient)
+        safeSet(Lighting, "OutdoorAmbient", origLighting.OutdoorAmbient)
+    end
+
+    -- 优化器其它 Lighting 改动
+    if PerfState.MASTER and PerfState.GLOBAL_SHADOW then
+        safeSet(Lighting, "ShadowSoftness", 0)
+        safeSet(Lighting, "EnvironmentDiffuseScale", 0)
+        safeSet(Lighting, "EnvironmentSpecularScale", 0)
+    else
+        safeSet(Lighting, "ShadowSoftness", origLighting.ShadowSoftness)
+        safeSet(Lighting, "EnvironmentDiffuseScale", origLighting.EnvironmentDiffuseScale)
+        safeSet(Lighting, "EnvironmentSpecularScale", origLighting.EnvironmentSpecularScale)
+    end
+end
 
 local function setNightVision(enable)
+    Config.NightVision = enable
+    refreshGlobalLighting()
     if enable then
-        if nvOriginals == nil then
-            nvOriginals = {
-                Brightness      = Lighting.Brightness,
-                Ambient         = Lighting.Ambient,
-                OutdoorAmbient  = Lighting.OutdoorAmbient,
-                ClockTime       = Lighting.ClockTime,
-                FogEnd          = Lighting.FogEnd,
-                GlobalShadows   = Lighting.GlobalShadows,
-            }
-        end
-        Lighting.Brightness     = 2
-        Lighting.Ambient        = Color3.fromRGB(140, 140, 140)
-        Lighting.OutdoorAmbient = Color3.fromRGB(140, 140, 140)
-        Lighting.FogEnd         = math.max(Lighting.FogEnd, 1e6)
-        Lighting.GlobalShadows  = false
         if not nvCC or not nvCC.Parent then
             nvCC = Instance.new("ColorCorrectionEffect")
             nvCC.Name = "NV_Brighten"
@@ -338,28 +412,335 @@ local function setNightVision(enable)
         end
         nvCC.Enabled = true
     else
-        if nvOriginals then
-            Lighting.Brightness     = nvOriginals.Brightness
-            Lighting.Ambient        = nvOriginals.Ambient
-            Lighting.OutdoorAmbient = nvOriginals.OutdoorAmbient
-            Lighting.ClockTime      = nvOriginals.ClockTime
-            Lighting.FogEnd         = nvOriginals.FogEnd
-            Lighting.GlobalShadows  = nvOriginals.GlobalShadows
-            nvOriginals = nil
+        if nvCC and nvCC.Parent then nvCC.Enabled = false end
+    end
+end
+
+-- ================= PostFX / Terrain (排除 nvCC) =================
+local function applyPostFx(enabled)
+    snapshotLighting()
+    for fx, orig in pairs(origLighting.PostFx) do
+        if fx.Parent and fx ~= nvCC then
+            safeSet(fx, "Enabled", enabled and false or orig)
         end
-        if nvCC and nvCC.Parent then
-            nvCC.Enabled = false
+    end
+    if enabled then
+        for _, inst in ipairs(Lighting:GetChildren()) do
+            if inst:IsA("PostEffect") and inst ~= nvCC then
+                if origLighting.PostFx[inst] == nil then
+                    origLighting.PostFx[inst] = inst.Enabled
+                end
+                safeSet(inst, "Enabled", false)
+            end
         end
     end
 end
 
--- ============ UI 构建（与原文一致） ============
+local function applyTerrain(enabled)
+    snapshotLighting()
+    local terrain = origLighting.Terrain or Workspace:FindFirstChildOfClass("Terrain")
+    if not terrain then return end
+    if enabled then
+        safeSet(terrain, "Decoration",       false)
+        safeSet(terrain, "WaterWaveSize",    0)
+        safeSet(terrain, "WaterWaveSpeed",   0)
+        safeSet(terrain, "WaterReflectance", 0)
+    else
+        for k, v in pairs(origLighting.TerrainWater) do
+            safeSet(terrain, k, v)
+        end
+    end
+end
+
+-- ================= 优化器分类 =================
+local VFX_TYPES        = { ParticleEmitter=true, Smoke=true, Fire=true, Sparkles=true, Trail=true, Beam=true }
+local LIGHT_TYPES      = { PointLight=true, SpotLight=true, SurfaceLight=true }
+local CHAR_DETAIL_TYPES= { Accessory=true, Shirt=true, Pants=true }
+
+local vfxList, lightList, shadowList, billboardList
+local charList, decalList, surfaceList, accList
+vfxList, lightList, shadowList, billboardList = {}, {}, {}, {}
+charList, decalList, surfaceList, accList      = {}, {}, {}, {}
+
+local pendingQueue = {}
+local running = true
+
+local function classify(inst)
+    local c = inst.ClassName
+    if VFX_TYPES[c] then
+        if origVFX[inst] == nil then
+            origVFX[inst] = inst.Enabled
+            table.insert(vfxList, inst)
+        end
+    elseif LIGHT_TYPES[c] then
+        if origLight[inst] == nil then
+            origLight[inst] = inst.Enabled
+            table.insert(lightList, inst)
+        end
+    elseif c == "BillboardGui" then
+        if origBillboard[inst] == nil then
+            origBillboard[inst] = inst.Enabled
+            table.insert(billboardList, inst)
+        end
+    elseif c == "Decal" or c == "Texture" then
+        if origDecalTex[inst] == nil then
+            origDecalTex[inst] = inst.Texture
+            origDecalT[inst]   = inst.Transparency
+            table.insert(decalList, inst)
+        end
+    elseif c == "SurfaceAppearance" then
+        if origSurfaceParent[inst] == nil and inst.Parent ~= nil then
+            origSurfaceParent[inst] = inst.Parent
+            table.insert(surfaceList, inst)
+        end
+    elseif c == "BasePart" then
+        if inst.CastShadow and origShadow[inst] == nil then
+            origShadow[inst] = true
+            table.insert(shadowList, inst)
+        end
+    elseif c == "LocalScript" and inst.Name == "Animate" then
+        local hum = inst.Parent
+        if hum and hum:IsA("Humanoid") then
+            local model = hum.Parent
+            if model and model:IsA("Model") and model ~= LP.Character then
+                if origAnimate[inst] == nil then
+                    origAnimate[inst] = inst.Disabled
+                    table.insert(charList, model)
+                end
+            end
+        end
+    elseif CHAR_DETAIL_TYPES[c] then
+        if origAccParent[inst] == nil and inst.Parent ~= nil then
+            origAccParent[inst] = inst.Parent
+            table.insert(accList, inst)
+        end
+    end
+end
+
+local function chunkedScan(root)
+    local stack = { root }
+    local count = 0
+    while #stack > 0 and running do
+        local node = table.remove(stack)
+        local ok, children = pcall(function() return node:GetChildren() end)
+        if ok then
+            for _, child in ipairs(children) do
+                table.insert(stack, child)
+                classify(child)
+                count += 1
+                if count >= PERF.SCAN_CHUNK then
+                    count = 0
+                    task.wait()
+                end
+            end
+        end
+    end
+end
+
+local function updateCulling()
+    if not running then return end
+    if not Camera or not Camera.Parent then
+        Camera = Workspace.CurrentCamera
+        if not Camera then return end
+    end
+    local camPos = Camera.CFrame.Position
+
+    if PerfState.MASTER and PerfState.VFX then
+        for _, inst in ipairs(vfxList) do
+            if inst.Parent then
+                local ok, pos = pcall(function()
+                    if inst:IsA("Beam") or inst:IsA("Trail") then
+                        return inst.Attachment0 and inst.Attachment0.WorldPosition or inst.Parent.Position
+                    end
+                    return inst.Parent.Position
+                end)
+                if ok and pos then
+                    local d = (pos - camPos).Magnitude
+                    safeSet(inst, "Enabled", d <= PERF.CULL_VFX_DIST and (origVFX[inst] ~= false))
+                end
+            end
+        end
+    end
+
+    if PerfState.MASTER and PerfState.LIGHT then
+        for _, inst in ipairs(lightList) do
+            if inst.Parent then
+                local d = (inst.Parent.Position - camPos).Magnitude
+                safeSet(inst, "Enabled", d <= PERF.CULL_LIGHT_DIST and (origLight[inst] ~= false))
+            end
+        end
+    end
+
+    if PerfState.MASTER and PerfState.SHADOW then
+        for _, part in ipairs(shadowList) do
+            if part.Parent then
+                local d = (part.Position - camPos).Magnitude
+                safeSet(part, "CastShadow", d <= PERF.CULL_SHADOW_DIST and (origShadow[part] ~= false))
+            end
+        end
+    end
+
+    if PerfState.MASTER and PerfState.BILLBOARD then
+        for _, gui in ipairs(billboardList) do
+            if gui.Parent then
+                local adornee = gui.Adornee or gui.Parent
+                if adornee and adornee:IsA("BasePart") then
+                    local d = (adornee.Position - camPos).Magnitude
+                    safeSet(gui, "Enabled", d <= PERF.CULL_BILLBOARD_DIST and (origBillboard[gui] ~= false))
+                end
+            end
+        end
+    end
+
+    if PerfState.MASTER and PerfState.DECAL then
+        for _, decal in ipairs(decalList) do
+            local parent = decal.Parent
+            if parent and parent:IsA("BasePart") then
+                local d = (parent.Position - camPos).Magnitude
+                if d > PERF.CULL_TEX_DIST then
+                    if decal.Texture ~= "" then
+                        safeSet(decal, "Texture", "")
+                        safeSet(decal, "Transparency", 1)
+                    end
+                else
+                    if origDecalTex[decal] and decal.Texture ~= origDecalTex[decal] then
+                        safeSet(decal, "Texture", origDecalTex[decal])
+                    end
+                    safeSet(decal, "Transparency", origDecalT[decal] or 0)
+                end
+            end
+        end
+    end
+
+    if PerfState.MASTER and PerfState.CHAR_DETAIL then
+        local seen = {}
+        for _, model in ipairs(charList) do
+            if model.Parent and not seen[model] then
+                seen[model] = true
+                local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
+                if root and root:IsA("BasePart") then
+                    local d = (root.Position - camPos).Magnitude
+                    local hum = model:FindFirstChildOfClass("Humanoid")
+                    if hum then
+                        local anim = hum:FindFirstChild("Animate")
+                        if anim and anim:IsA("LocalScript") then
+                            safeSet(anim, "Disabled", d > PERF.CULL_ANIM_DIST)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function processQueue()
+    if #pendingQueue == 0 then return end
+    local n = math.min(#pendingQueue, PERF.QUEUE_BATCH)
+    for _ = 1, n do
+        -- O(1) 末尾弹出，顺序无影响
+        local inst = table.remove(pendingQueue)
+        if inst and inst.Parent then pcall(classify, inst) end
+    end
+end
+
+-- 分类撤销 / 重应用
+local function restoreCategory(key)
+    if key == "VFX" then
+        for inst, en in pairs(origVFX) do if inst.Parent then safeSet(inst, "Enabled", en) end end
+    elseif key == "LIGHT" then
+        for inst, en in pairs(origLight) do if inst.Parent then safeSet(inst, "Enabled", en) end end
+    elseif key == "SHADOW" then
+        for part, cs in pairs(origShadow) do if part.Parent then safeSet(part, "CastShadow", cs) end end
+    elseif key == "BILLBOARD" then
+        for gui, en in pairs(origBillboard) do if gui.Parent then safeSet(gui, "Enabled", en) end end
+    elseif key == "DECAL" then
+        for decal, tex in pairs(origDecalTex) do
+            if decal.Parent then
+                safeSet(decal, "Texture", tex)
+                safeSet(decal, "Transparency", origDecalT[decal] or 0)
+            end
+        end
+    elseif key == "SURFACE" then
+        for sa, parent in pairs(origSurfaceParent) do
+            if sa and parent then pcall(function() sa.Parent = parent end) end
+        end
+    elseif key == "CHAR_DETAIL" then
+        for anim, disabled in pairs(origAnimate) do
+            if anim.Parent then safeSet(anim, "Disabled", disabled) end
+        end
+        for acc, parent in pairs(origAccParent) do
+            if acc and parent then pcall(function() acc.Parent = parent end) end
+        end
+    end
+end
+
+local function reapplyCategory(key)
+    if key == "VFX" then
+        for inst in pairs(origVFX) do if inst.Parent then safeSet(inst, "Enabled", false) end end
+    elseif key == "LIGHT" then
+        for inst in pairs(origLight) do if inst.Parent then safeSet(inst, "Enabled", false) end end
+    elseif key == "SHADOW" then
+        for part in pairs(origShadow) do if part.Parent then safeSet(part, "CastShadow", false) end end
+    elseif key == "BILLBOARD" then
+        for gui in pairs(origBillboard) do if gui.Parent then safeSet(gui, "Enabled", false) end end
+    elseif key == "DECAL" then
+        for decal in pairs(origDecalTex) do
+            if decal.Parent then
+                safeSet(decal, "Texture", "")
+                safeSet(decal, "Transparency", 1)
+            end
+        end
+    elseif key == "SURFACE" then
+        for sa, parent in pairs(origSurfaceParent) do
+            if sa and parent then pcall(function() sa.Parent = nil end) end
+        end
+    elseif key == "CHAR_DETAIL" then
+        for anim in pairs(origAnimate) do if anim.Parent then safeSet(anim, "Disabled", true) end end
+        for acc, parent in pairs(origAccParent) do
+            if acc and parent then pcall(function() acc.Parent = nil end) end
+        end
+    end
+end
+
+local function setPerf(key, value)
+    PerfState[key] = value
+    if key == "MASTER" then
+        if value then
+            refreshGlobalLighting()
+            applyPostFx(PerfState.POST_FX)
+            applyTerrain(PerfState.TERRAIN)
+            for _, k in ipairs({"VFX","LIGHT","SHADOW","BILLBOARD","DECAL","SURFACE","CHAR_DETAIL"}) do
+                if PerfState[k] then reapplyCategory(k) else restoreCategory(k) end
+            end
+        else
+            refreshGlobalLighting()
+            applyPostFx(false)
+            applyTerrain(false)
+            for _, k in ipairs({"VFX","LIGHT","SHADOW","BILLBOARD","DECAL","SURFACE","CHAR_DETAIL"}) do
+                restoreCategory(k)
+            end
+        end
+        return
+    end
+    if key == "GLOBAL_SHADOW" then
+        refreshGlobalLighting()
+    elseif key == "POST_FX" then
+        applyPostFx(PerfState.MASTER and value)
+    elseif key == "TERRAIN" then
+        applyTerrain(PerfState.MASTER and value)
+    else
+        if not PerfState.MASTER then return end
+        if value then reapplyCategory(key) else restoreCategory(key) end
+    end
+end
+
+-- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "AimAssistUI"
 ScreenGui.ResetOnSpawn = false
 ScreenGui.IgnoreGuiInset = true
 ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-local ok = pcall(function() ScreenGui.Parent = game:GetService("CoreGui") end)
+local ok = pcall(function() ScreenGui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
 if not ok then ScreenGui.Parent = LP:WaitForChild("PlayerGui") end
 
 local FovCircle = Instance.new("Frame")
@@ -404,7 +785,7 @@ TargetDisplay.Text = "当前瞄准: 无"
 TargetDisplay.ZIndex = 21
 TargetDisplay.Parent = TargetFrame
 
--- ============ 自身血量 HUD ============
+-- 自身血量
 local SelfHPFrame = Instance.new("Frame")
 SelfHPFrame.Name = "SelfHPFrame"
 SelfHPFrame.Size = UDim2.new(0, 220, 0, 40)
@@ -530,10 +911,10 @@ MainScroll.ZIndex = 2
 MainScroll.Parent = Panel
 
 local UIPadding = Instance.new("UIPadding", MainScroll)
-UIPadding.PaddingTop = UDim.new(0, 34)
+UIPadding.PaddingTop    = UDim.new(0, 34)
 UIPadding.PaddingBottom = UDim.new(0, 12)
-UIPadding.PaddingLeft = UDim.new(0, 10)
-UIPadding.PaddingRight = UDim.new(0, 12)
+UIPadding.PaddingLeft   = UDim.new(0, 10)
+UIPadding.PaddingRight  = UDim.new(0, 12)
 
 local UIListLayout = Instance.new("UIListLayout", MainScroll)
 UIListLayout.Padding = UDim.new(0, 8)
@@ -571,7 +952,7 @@ Instance.new("UICorner", BallBtn).CornerRadius = UDim.new(1, 0)
 
 local NameBox
 
--- ============ 拖拽 ============
+-- ================= 拖拽 & 点击 =================
 local dragging, dragStart, startPos, dragDistance = false, nil, nil, 0
 local currentTouchedBtn, draggingGui = nil, nil
 
@@ -591,6 +972,7 @@ addConnection(UserInputService.InputBegan:Connect(function(input)
     if input.UserInputType ~= Enum.UserInputType.MouseButton1
        and input.UserInputType ~= Enum.UserInputType.Touch then return end
     local point = input.Position
+
     if NameBox and isPointInGui(NameBox, point) then return end
 
     for _, data in ipairs(ButtonRegistry) do
@@ -655,14 +1037,13 @@ registerButton(MinBtn, function()
     BallBtn.Visible = true
     BallBtn.Position = Panel.Position
 end)
-
 registerButton(BallBtn, function()
     BallBtn.Visible = false
     Panel.Visible = true
     Panel.Position = BallBtn.Position
 end)
 
--- ============ 控件生成（与原文一致） ============
+-- ================= 控件生成 =================
 local currentLayoutOrder = 1
 local function getNewOrder() currentLayoutOrder += 1 return currentLayoutOrder end
 
@@ -719,7 +1100,7 @@ local function createToggle(labelText, initialValue, callback, parentOverride)
     }
 end
 
--- ============ 透视类折叠组 ============
+-- ================= 折叠组：透视类 =================
 local ESPGroupHeader = Instance.new("TextButton")
 ESPGroupHeader.Size = UDim2.new(1, 0, 0, 28)
 ESPGroupHeader.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
@@ -741,11 +1122,9 @@ ESPGroupBody.BorderSizePixel = 0
 ESPGroupBody.LayoutOrder = getNewOrder()
 ESPGroupBody.Parent = MainScroll
 Instance.new("UICorner", ESPGroupBody).CornerRadius = UDim.new(0, 6)
-
 local ESPGroupBodyLayout = Instance.new("UIListLayout", ESPGroupBody)
 ESPGroupBodyLayout.Padding = UDim.new(0, 6)
 ESPGroupBodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
-
 local ESPGroupBodyPadding = Instance.new("UIPadding", ESPGroupBody)
 ESPGroupBodyPadding.PaddingTop = UDim.new(0, 8)
 ESPGroupBodyPadding.PaddingBottom = UDim.new(0, 8)
@@ -779,10 +1158,9 @@ createToggle("显示自身血量", Config.ShowSelfHP, function(v)
 end)
 createToggle("交互加速", Config.QuickInteract, function(v)
     Config.QuickInteract = v
-    task.defer(function() sweepInteract(v) end)
+    sweepInteract(v)
 end)
 createToggle("夜视", Config.NightVision, function(v)
-    Config.NightVision = v
     setNightVision(v)
 end)
 
@@ -791,7 +1169,7 @@ local hitboxToggle = createToggle("碰撞箱", Config.Hitbox, function(v)
     if not v then cleanupAllHitboxes() end
 end)
 
--- ============ 碰撞箱大小控件 ============
+-- ================= 碰撞箱大小 =================
 local HitboxSizeContainer = Instance.new("Frame")
 HitboxSizeContainer.Size = UDim2.new(1, 0, 0, 30)
 HitboxSizeContainer.BackgroundTransparency = 1
@@ -831,13 +1209,10 @@ local function setHitboxSize(newSize)
     newSize = math.clamp(math.floor(newSize), 1, 30)
     Config.HitboxSize = Vector3.new(newSize, newSize, newSize)
     HitboxSizeLabel.Text = "碰撞箱大小: " .. newSize
-    if Config.Hitbox then
-        cleanupAllHitboxes()
-    end
+    if Config.Hitbox then cleanupAllHitboxes() end
 end
-
 registerButton(HBMinus, function() setHitboxSize(Config.HitboxSize.X - 1) end)
-registerButton(HBPlus, function() setHitboxSize(Config.HitboxSize.X + 1) end)
+registerButton(HBPlus,  function() setHitboxSize(Config.HitboxSize.X + 1) end)
 
 addConnection(UserInputService.InputBegan:Connect(function(input, gpe)
     if gpe then return end
@@ -865,7 +1240,7 @@ registerButton(AimPartBtn, function()
     AimPartBtn.Text = "瞄准部位: " .. (Config.AimPart == "Head" and "头" or "胸")
 end)
 
--- ============ R6/R15 Part 解析 ============
+-- ================= R6/R15 Part 解析 =================
 local function resolveAimPart(model)
     if not model then return nil end
     if Config.AimPart == "Chest" then
@@ -881,99 +1256,77 @@ local function resolveAimPart(model)
     end
 end
 
--- ============ 距离辅助（平方距离） ============
 local function getEntityRootPos(model)
     local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
     return root and root.Position
 end
-
 local function isWithinESPRange(model)
     local pos = getEntityRootPos(model)
     if not pos then return false end
-    local cp = Camera.CFrame.Position
-    local dx, dy, dz = pos.X - cp.X, pos.Y - cp.Y, pos.Z - cp.Z
-    local dSq = dx*dx + dy*dy + dz*dz
-    local r = Config.ESPDistance
-    return dSq <= r * r
+    return (Camera.CFrame.Position - pos).Magnitude <= Config.ESPDistance
 end
 
--- ============ FOV / ESP距离 / 自瞄距离 / 预判尺度 控件 ============
-local function makeStepper(parent, labelPrefix, initialText, minusCb, plusCb)
-    local container = Instance.new("Frame")
-    container.Size = UDim2.new(1, 0, 0, 30)
-    container.BackgroundTransparency = 1
-    container.LayoutOrder = getNewOrder()
-    container.Parent = parent
-
-    local lbl = Instance.new("TextLabel", container)
-    lbl.Size = UDim2.new(0, 140, 1, 0)
-    lbl.BackgroundTransparency = 1
-    lbl.Text = initialText
-    lbl.TextColor3 = Color3.fromRGB(230, 230, 230)
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.Font = Enum.Font.GothamBold
-    lbl.TextSize = 14
-
-    local minus = Instance.new("TextButton", container)
-    minus.Size = UDim2.new(0, 35, 0, 28)
-    minus.Position = UDim2.new(1, -85, 0, 1)
-    minus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-    minus.Text = "-"
-    minus.TextColor3 = Color3.new(1, 1, 1)
-    minus.TextSize = 20
-    minus.Font = Enum.Font.GothamBold
-    Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 6)
-
-    local plus = Instance.new("TextButton", container)
-    plus.Size = UDim2.new(0, 45, 0, 28)
-    plus.Position = UDim2.new(1, -45, 0, 1)
-    plus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-    plus.Text = "+"
-    plus.TextColor3 = Color3.new(1, 1, 1)
-    plus.TextSize = 20
-    plus.Font = Enum.Font.GothamBold
-    Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 6)
-
-    registerButton(minus, function() minusCb(lbl) end)
-    registerButton(plus, function() plusCb(lbl) end)
-    return lbl
+-- ================= FOV / ESP距离 / 自瞄距离 / 预判尺度 控件 =================
+local function makeStepper(labelText, getValue, setValue, step, fmt)
+    local C = Instance.new("Frame")
+    C.Size = UDim2.new(1, 0, 0, 30)
+    C.BackgroundTransparency = 1
+    C.LayoutOrder = getNewOrder()
+    C.Parent = MainScroll
+    local L = Instance.new("TextLabel", C)
+    L.Size = UDim2.new(0, 140, 1, 0)
+    L.BackgroundTransparency = 1
+    L.Text = fmt(getValue())
+    L.TextColor3 = Color3.fromRGB(230, 230, 230)
+    L.TextXAlignment = Enum.TextXAlignment.Left
+    L.Font = Enum.Font.GothamBold
+    L.TextSize = 14
+    local M = Instance.new("TextButton", C)
+    M.Size = UDim2.new(0, 35, 0, 28)
+    M.Position = UDim2.new(1, -85, 0, 1)
+    M.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    M.Text = "-"
+    M.TextColor3 = Color3.new(1, 1, 1)
+    M.TextSize = 20
+    M.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", M).CornerRadius = UDim.new(0, 6)
+    local P = Instance.new("TextButton", C)
+    P.Size = UDim2.new(0, 45, 0, 28)
+    P.Position = UDim2.new(1, -45, 0, 1)
+    P.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    P.Text = "+"
+    P.TextColor3 = Color3.new(1, 1, 1)
+    P.TextSize = 20
+    P.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", P).CornerRadius = UDim.new(0, 6)
+    registerButton(M, function()
+        setValue(getValue() - step)
+        L.Text = fmt(getValue())
+    end)
+    registerButton(P, function()
+        setValue(getValue() + step)
+        L.Text = fmt(getValue())
+    end)
+    return L
 end
 
-makeStepper(MainScroll, "fov", "FOV: " .. Config.FOV, function(lbl)
-    Config.FOV = math.max(20, Config.FOV - 20)
-    lbl.Text = "FOV: " .. Config.FOV
-    updateFovUI()
-end, function(lbl)
-    Config.FOV = math.min(500, Config.FOV + 20)
-    lbl.Text = "FOV: " .. Config.FOV
-    updateFovUI()
-end)
+makeStepper("FOV", function() return Config.FOV end,
+    function(v) Config.FOV = math.clamp(v, 20, 500); updateFovUI() end,
+    20, function(v) return "FOV: " .. v end)
 
-makeStepper(MainScroll, "espd", "ESP距离: " .. Config.ESPDistance, function(lbl)
-    Config.ESPDistance = math.max(100, Config.ESPDistance - 100)
-    lbl.Text = "ESP距离: " .. Config.ESPDistance
-end, function(lbl)
-    Config.ESPDistance = math.min(5000, Config.ESPDistance + 100)
-    lbl.Text = "ESP距离: " .. Config.ESPDistance
-end)
+makeStepper("ESP距离", function() return Config.ESPDistance end,
+    function(v) Config.ESPDistance = math.clamp(v, 100, 5000) end,
+    100, function(v) return "ESP距离: " .. v end)
 
-makeStepper(MainScroll, "aimd", "自瞄距离: " .. Config.AimDistance, function(lbl)
-    Config.AimDistance = math.max(50, Config.AimDistance - 50)
-    lbl.Text = "自瞄距离: " .. Config.AimDistance
-end, function(lbl)
-    Config.AimDistance = math.min(2000, Config.AimDistance + 50)
-    lbl.Text = "自瞄距离: " .. Config.AimDistance
-end)
+makeStepper("自瞄距离", function() return Config.AimDistance end,
+    function(v) Config.AimDistance = math.clamp(v, 50, 2000) end,
+    50, function(v) return "自瞄距离: " .. v end)
 
-makeStepper(MainScroll, "pd", "预判距离尺度: " .. Config.PredictDistanceScale, function(lbl)
-    Config.PredictDistanceScale = math.max(50, Config.PredictDistanceScale - 50)
-    lbl.Text = "预判距离尺度: " .. Config.PredictDistanceScale
-end, function(lbl)
-    Config.PredictDistanceScale = math.min(2000, Config.PredictDistanceScale + 50)
-    lbl.Text = "预判距离尺度: " .. Config.PredictDistanceScale
-end)
+makeStepper("预判距离尺度", function() return Config.PredictDistanceScale end,
+    function(v) Config.PredictDistanceScale = math.clamp(v, 50, 2000) end,
+    50, function(v) return "预判距离尺度: " .. v end)
 
--- ============ 白名单输入 ============
+-- ================= 白名单 UI =================
 local NameInputContainer = Instance.new("Frame")
 NameInputContainer.Size = UDim2.new(1, 0, 0, 30)
 NameInputContainer.BackgroundTransparency = 1
@@ -1035,11 +1388,9 @@ WhitelistContainer.LayoutOrder = getNewOrder()
 WhitelistContainer.ZIndex = 2
 WhitelistContainer.Parent = MainScroll
 Instance.new("UICorner", WhitelistContainer).CornerRadius = UDim.new(0, 6)
-
 local WC_ListLayout = Instance.new("UIListLayout", WhitelistContainer)
 WC_ListLayout.Padding = UDim.new(0, 4)
 WC_ListLayout.SortOrder = Enum.SortOrder.LayoutOrder
-
 local WC_Padding = Instance.new("UIPadding", WhitelistContainer)
 WC_Padding.PaddingTop = UDim.new(0, 5)
 WC_Padding.PaddingBottom = UDim.new(0, 5)
@@ -1057,13 +1408,10 @@ TeamStatusLabel.LayoutOrder = getNewOrder()
 TeamStatusLabel.ZIndex = 3
 TeamStatusLabel.Parent = MainScroll
 
--- ============ 白名单 UI 刷新（节流用） ============
-local RefreshWhitelistUI  -- 前向声明
-RefreshWhitelistUI = function()
+local function RefreshWhitelistUI()
     for _, child in ipairs(WhitelistContainer:GetChildren()) do
         if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
     end
-
     local entries = {}
     for inst, v in pairs(Whitelist) do
         if v and inst and inst.Parent then table.insert(entries, inst) end
@@ -1071,7 +1419,6 @@ RefreshWhitelistUI = function()
     table.sort(entries, function(a, b)
         return getEntityName(a):lower() < getEntityName(b):lower()
     end)
-
     if #entries == 0 then
         local emptyLabel = Instance.new("TextLabel", WhitelistContainer)
         emptyLabel.Size = UDim2.new(1, 0, 0, 25)
@@ -1081,10 +1428,8 @@ RefreshWhitelistUI = function()
         emptyLabel.TextSize = 12
         emptyLabel.Font = Enum.Font.Gotham
         emptyLabel.ZIndex = 3
-        emptyLabel.Parent = WhitelistContainer
         return
     end
-
     for i, inst in ipairs(entries) do
         local label = getEntityName(inst)
         if not inst:IsA("Player") then label = label .. " [NPC]" end
@@ -1101,28 +1446,25 @@ RefreshWhitelistUI = function()
         Instance.new("UICorner", item).CornerRadius = UDim.new(0, 4)
         item.MouseButton1Click:Connect(function()
             Whitelist[inst] = nil
-            requestWLRefresh()
+            RefreshWhitelistUI()
         end)
     end
 end
-_G.__refreshWhitelistUI = RefreshWhitelistUI
 
 local function addWhitelist(inst)
     local ent = resolveEntity(inst)
     if not ent then return false end
     Whitelist[ent] = true
-    requestWLRefresh()
+    RefreshWhitelistUI()
     return true
 end
-
 local function removeWhitelist(inst)
     local ent = resolveEntity(inst)
     if not ent or not Whitelist[ent] then return false end
     Whitelist[ent] = nil
-    requestWLRefresh()
+    RefreshWhitelistUI()
     return true
 end
-
 local function findByName(name)
     name = string.lower(name)
     for _, p in ipairs(Players:GetPlayers()) do
@@ -1146,13 +1488,13 @@ registerButton(AddBtn, function()
     NameBox.Text = ""
 end)
 
--- ============ 准心指向 ============
+-- ================= 准心指向 =================
 local function getTargetOnCrosshairIgnoreWalls()
     local lookVector = Camera.CFrame.LookVector
     local camPos = Camera.CFrame.Position
     local center = Camera.ViewportSize / 2
     local bestInst, bestDot = nil, 0.92
-    local fallbackInst, fallbackDistSq = nil, Config.FOV * Config.FOV
+    local fallbackInst, fallbackDist = nil, Config.FOV
 
     local function checkModel(model)
         if not isEntityAlive(model) then return end
@@ -1169,16 +1511,13 @@ local function getTargetOnCrosshairIgnoreWalls()
         end
         local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
         if onScreen then
-            local dx = sp.X - center.X
-            local dy = sp.Y - center.Y
-            local dSq = dx*dx + dy*dy
-            if dSq < fallbackDistSq then
-                fallbackDistSq = dSq
+            local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+            if d < fallbackDist then
+                fallbackDist = d
                 fallbackInst = p or model
             end
         end
     end
-
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LP and p.Character then checkModel(p.Character) end
     end
@@ -1192,7 +1531,6 @@ registerButton(AimAddBtn, function()
     local t = getTargetOnCrosshairIgnoreWalls()
     if t and not isWhitelisted(t) then addWhitelist(t) end
 end)
-
 registerButton(AimRemoveBtn, function()
     local t = getTargetOnCrosshairIgnoreWalls()
     if t then removeWhitelist(t) end
@@ -1200,7 +1538,7 @@ end)
 
 task.spawn(function()
     while not isUnloaded do
-        task.wait(CONFIG.TARGET_UI_INTERVAL)
+        task.wait(0.1)
         if Config.ShowTargetUI then
             local inst = getTargetOnCrosshairIgnoreWalls()
             if inst then
@@ -1221,18 +1559,62 @@ task.spawn(function()
     end
 end)
 
--- ============ ESP 清理（注册表版） ============
+-- ================= 性能优化折叠组 =================
+local PerfGroupHeader = Instance.new("TextButton")
+PerfGroupHeader.Size = UDim2.new(1, 0, 0, 28)
+PerfGroupHeader.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
+PerfGroupHeader.Text = "▼  性能优化"
+PerfGroupHeader.TextColor3 = Color3.fromRGB(230, 230, 230)
+PerfGroupHeader.TextSize = 13
+PerfGroupHeader.Font = Enum.Font.GothamBold
+PerfGroupHeader.TextXAlignment = Enum.TextXAlignment.Left
+PerfGroupHeader.AutoButtonColor = false
+PerfGroupHeader.LayoutOrder = getNewOrder()
+PerfGroupHeader.Parent = MainScroll
+Instance.new("UICorner", PerfGroupHeader).CornerRadius = UDim.new(0, 6)
+
+local PerfGroupBody = Instance.new("Frame")
+PerfGroupBody.Size = UDim2.new(1, 0, 0, 0)
+PerfGroupBody.AutomaticSize = Enum.AutomaticSize.Y
+PerfGroupBody.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+PerfGroupBody.BorderSizePixel = 0
+PerfGroupBody.LayoutOrder = getNewOrder()
+PerfGroupBody.Parent = MainScroll
+Instance.new("UICorner", PerfGroupBody).CornerRadius = UDim.new(0, 6)
+local PerfGroupBodyLayout = Instance.new("UIListLayout", PerfGroupBody)
+PerfGroupBodyLayout.Padding = UDim.new(0, 6)
+PerfGroupBodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
+local PerfGroupBodyPadding = Instance.new("UIPadding", PerfGroupBody)
+PerfGroupBodyPadding.PaddingTop = UDim.new(0, 8)
+PerfGroupBodyPadding.PaddingBottom = UDim.new(0, 8)
+PerfGroupBodyPadding.PaddingLeft = UDim.new(0, 8)
+PerfGroupBodyPadding.PaddingRight = UDim.new(0, 8)
+
+local perfGroupExpanded = false
+PerfGroupBody.Visible = false
+PerfGroupHeader.Text = "▶  性能优化"
+registerButton(PerfGroupHeader, function()
+    perfGroupExpanded = not perfGroupExpanded
+    PerfGroupBody.Visible = perfGroupExpanded
+    PerfGroupHeader.Text = perfGroupExpanded and "▼  性能优化" or "▶  性能优化"
+end)
+
+createToggle(PERF_LABELS.MASTER, PerfState.MASTER, function(v) setPerf("MASTER", v) end, PerfGroupBody)
+for _, key in ipairs(PERF_TOGGLE_ORDER) do
+    createToggle(PERF_LABELS[key], PerfState[key], function(v) setPerf(key, v) end, PerfGroupBody)
+end
+
+-- ================= ESP 清理 =================
 local function removeESP(model)
     if not model then return end
-    local hl = activeHighlights[model]
-    if hl then
-        if hl.Parent then hl:Destroy() end
+    if activeHighlights[model] then
+        if activeHighlights[model].Parent then activeHighlights[model]:Destroy() end
         activeHighlights[model] = nil
     end
-    local bb = espHealthBillboards[model]
-    if bb then
-        if bb.Parent then bb:Destroy() end
-        espHealthBillboards[model] = nil
+    local hl = model:FindFirstChild("BrutalESP")
+    if hl then hl:Destroy() end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then d:Destroy() end
     end
 end
 
@@ -1248,6 +1630,7 @@ Instance.new("UICorner", UnloadBtn).CornerRadius = UDim.new(0, 6)
 
 local function UnloadAim()
     isUnloaded = true
+    running = false
     Config.Enabled = false
     Config.ESP = false
     Config.Hitbox = false
@@ -1256,7 +1639,9 @@ local function UnloadAim()
     activeHighlights = {}
     cleanupESPHealth()
     cleanupAllHitboxes()
-    task.spawn(function() sweepInteract(false) end)
+    sweepInteract(false)
+    -- 恢复性能优化
+    pcall(function() setPerf("MASTER", false) end)
     setNightVision(false)
     if nvCC and nvCC.Parent then nvCC:Destroy() end
     nvCC = nil
@@ -1265,94 +1650,33 @@ local function UnloadAim()
     for k in pairs(Whitelist) do Whitelist[k] = nil end
     if ScreenGui and ScreenGui.Parent then ScreenGui:Destroy() end
     getgenv().UnloadAim = nil
-    _G.__refreshWhitelistUI = nil
     print("[AimAssist] 已卸载。")
 end
 registerButton(UnloadBtn, UnloadAim)
 getgenv().UnloadAim = UnloadAim
 
--- ============ NPC 缓存（事件驱动 + 定期重建） ============
-local function isNPC(model)
-    if not model or not model.Parent then return false end
-    if Players:GetPlayerFromCharacter(model) then return false end
-    if not isEntityAlive(model) then return false end
-    local ancestor = model:FindFirstAncestorOfClass("Model")
-    while ancestor do
-        if ancestor:FindFirstChildOfClass("Humanoid") then return false end
-        ancestor = ancestor:FindFirstAncestorOfClass("Model")
-    end
-    return true
-end
-
-local function tryAddNPC(model)
-    if NPCSet[model] then return end
-    if isNPC(model) then
-        NPCSet[model] = true
-    end
-end
-
-local function rebuildNPCCache()
-    table.clear(NPCCache)
-    for m in pairs(NPCSet) do
-        if m.Parent and isEntityAlive(m) then
-            table.insert(NPCCache, m)
-        else
-            NPCSet[m] = nil
-        end
-    end
-end
-
--- DescendantAdded 队列（批量消费）
-local pendingNPCModelCheck = setmetatable({}, {__mode = "k"})
-addConnection(workspace.DescendantAdded:Connect(function(inst)
-    if inst:IsA("Model") then
-        pendingNPCModelCheck[inst] = true
-    elseif inst:IsA("Humanoid") then
-        local model = inst.Parent
-        if model and model:IsA("Model") then
-            pendingNPCModelCheck[model] = true
-        end
-    end
-end))
-
-addConnection(workspace.DescendantRemoving:Connect(function(inst)
-    if inst:IsA("Model") and NPCSet[inst] then
-        NPCSet[inst] = nil
-    end
-end))
-
--- 批量消费 + 定期 rebuild
-task.spawn(function()
-    while not isUnloaded do
-        task.wait(CONFIG.NPC_EVENT_BATCH)
-        for model in pairs(pendingNPCModelCheck) do
-            pendingNPCModelCheck[model] = nil
-            if model.Parent then tryAddNPC(model) end
-        end
-    end
-end)
-
-task.spawn(function()
-    while not isUnloaded do
-        task.wait(CONFIG.NPC_REBUILD)
-        rebuildNPCCache()
-    end
-end)
-
--- 初始 NPC 扫描（分片，避免阻塞）
-task.defer(function()
-    chunkedScan(workspace, function(inst)
-        if inst:IsA("Model") then
-            tryAddNPC(inst)
-        end
-    end)
-    rebuildNPCCache()
-end)
-
--- ============ 碰撞箱（独立循环，频率低） ============
+-- ================= NPC 扫描 + 碰撞箱（1s） =================
 task.spawn(function()
     while not isUnloaded do
         task.wait(1)
+        local newCache = {}
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if obj:IsA("Model") and obj ~= LP.Character then
+                if isEntityAlive(obj) and not Players:GetPlayerFromCharacter(obj) then
+                    local ancestorModel = obj:FindFirstAncestorOfClass("Model")
+                    local nested = false
+                    while ancestorModel do
+                        if ancestorModel:FindFirstChildOfClass("Humanoid") then
+                            nested = true; break
+                        end
+                        ancestorModel = ancestorModel:FindFirstAncestorOfClass("Model")
+                    end
+                    if not nested then table.insert(newCache, obj) end
+                end
+            end
+        end
+        NPCCache = newCache
+
         if Config.Hitbox then
             local function handleModel(model)
                 if not model or not model.Parent then return end
@@ -1364,18 +1688,15 @@ task.spawn(function()
                     applyHitbox(head)
                 end
             end
-
             for _, p in ipairs(Players:GetPlayers()) do
                 if p ~= LP and p.Character then handleModel(p.Character) end
             end
-            for _, npc in ipairs(NPCCache) do
-                handleModel(npc)
-            end
+            for _, npc in ipairs(NPCCache) do handleModel(npc) end
         end
     end
 end)
 
--- ============ ESP ============
+-- ================= ESP =================
 local function applyESPHealth(model, isWhite)
     if not Config.ShowESPHealth then return end
     if not isEntityAlive(model) then return end
@@ -1383,8 +1704,8 @@ local function applyESPHealth(model, isWhite)
     local hum = model:FindFirstChildOfClass("Humanoid")
     if not (head and hum) then return end
 
-    local billboard = espHealthBillboards[model]
-    if not billboard or not billboard.Parent then
+    local billboard = head:FindFirstChild("BrutalESPHealth")
+    if not billboard then
         billboard = Instance.new("BillboardGui")
         billboard.Name = "BrutalESPHealth"
         billboard.Size = UDim2.new(0, 80, 0, 14)
@@ -1393,7 +1714,6 @@ local function applyESPHealth(model, isWhite)
         billboard.Adornee = head
         billboard.MaxDistance = math.huge
         billboard.Parent = head
-
         local bg = Instance.new("Frame")
         bg.Name = "Bg"
         bg.Size = UDim2.new(1, 0, 0, 8)
@@ -1404,7 +1724,6 @@ local function applyESPHealth(model, isWhite)
         local stroke = Instance.new("UIStroke", bg)
         stroke.Color = Color3.fromRGB(0, 0, 0)
         stroke.Thickness = 1
-
         local fill = Instance.new("Frame")
         fill.Name = "Fill"
         fill.Size = UDim2.new(1, 0, 1, 0)
@@ -1412,7 +1731,6 @@ local function applyESPHealth(model, isWhite)
         fill.BorderSizePixel = 0
         fill.Parent = bg
         Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
-
         local text = Instance.new("TextLabel")
         text.Name = "HPText"
         text.Size = UDim2.new(1, 0, 0, 12)
@@ -1424,41 +1742,29 @@ local function applyESPHealth(model, isWhite)
         text.Font = Enum.Font.GothamBold
         text.TextSize = 11
         text.Parent = billboard
-
-        espHealthBillboards[model] = billboard
     end
-
     local bg = billboard:FindFirstChild("Bg")
     local fill = bg and bg:FindFirstChild("Fill")
     local text = billboard:FindFirstChild("HPText")
     if not (bg and fill and text) then return end
-
     local maxHP = math.max(hum.MaxHealth, 1)
     local hp = math.clamp(hum.Health, 0, maxHP)
-    local ratio = hp / maxHP
-    fill.Size = UDim2.new(ratio, 0, 1, 0)
-
+    fill.Size = UDim2.new(hp / maxHP, 0, 1, 0)
     if isWhite or (Config.TeamCheck and isTeammate(model)) then
         fill.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
     else
         local p = Players:GetPlayerFromCharacter(model)
-        if p then
-            fill.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
-        else
-            fill.BackgroundColor3 = Color3.fromRGB(255, 165, 0)
-        end
+        if p then fill.BackgroundColor3 = Color3.fromRGB(255, 50, 50)
+        else fill.BackgroundColor3 = Color3.fromRGB(255, 165, 0) end
     end
-
     text.Text = string.format("%d/%d", math.floor(hp), math.floor(maxHP))
 end
 
 local function applyESP(model, isWhite)
-    if not model or not model.Parent or not isEntityAlive(model) then
-        removeESP(model)
-        return
-    end
-    local hl = activeHighlights[model]
-    if not hl or not hl.Parent then
+    if not model or not model.Parent then removeESP(model); return end
+    if not isEntityAlive(model) then removeESP(model); return end
+    local hl = model:FindFirstChild("BrutalESP")
+    if not hl then
         hl = Instance.new("Highlight")
         hl.Name = "BrutalESP"
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
@@ -1486,7 +1792,7 @@ end
 
 task.spawn(function()
     while not isUnloaded do
-        task.wait(CONFIG.ESP_INTERVAL)
+        task.wait(0.2)
         if Config.ESP then
             local seen = {}
             for _, p in ipairs(Players:GetPlayers()) do
@@ -1502,9 +1808,7 @@ task.spawn(function()
                 end
             end
             for model in pairs(activeHighlights) do
-                if not seen[model] or not isEntityAlive(model) then
-                    removeESP(model)
-                end
+                if not seen[model] or not isEntityAlive(model) then removeESP(model) end
             end
         else
             for model in pairs(activeHighlights) do removeESP(model) end
@@ -1512,23 +1816,17 @@ task.spawn(function()
     end
 end)
 
--- ============ 预判计算 ============
+-- ================= 预判计算 =================
 local function computePrediction(part, hrp)
     local src = Camera.CFrame.Position
     local tgt = part.Position
     if not src or not tgt then return tgt end
-
     local vel = Vector3.zero
-    if hrp then
-        vel = hrp.AssemblyLinearVelocity
-    elseif part:IsA("BasePart") then
-        vel = part.AssemblyLinearVelocity
-    end
-
+    if hrp then vel = hrp.AssemblyLinearVelocity
+    elseif part:IsA("BasePart") then vel = part.AssemblyLinearVelocity end
     local dist = (tgt - src).Magnitude
     if dist < 1e-3 then return tgt end
     local travelTime = dist / math.max(Config.BulletSpeed, 1)
-
     local mult
     if Config.PredictMode == "distance" then
         local t = math.clamp(dist / math.max(Config.PredictDistanceScale, 1), 0, 1)
@@ -1536,30 +1834,25 @@ local function computePrediction(part, hrp)
     else
         mult = Config.PredictMultiplier
     end
-
     local predicted = tgt + vel * travelTime * mult
     if Config.PredictGravity then
         local g = Config.BulletGravity
-        if not g or g == 0 then g = workspace.Gravity end
+        if not g or g == 0 then g = Workspace.Gravity end
         predicted = predicted + Vector3.new(0, 0.5 * g * travelTime * travelTime, 0)
     end
     return predicted
 end
 
--- ============ 自瞄（平方距离 + filter 表复用） ============
-local aimRayFilter = {}
+-- ================= 自瞄 =================
 local aimRayParams = RaycastParams.new()
 aimRayParams.FilterType = Enum.RaycastFilterType.Exclude
 aimRayParams.IgnoreWater = true
-aimRayParams.FilterDescendantsInstances = aimRayFilter
 
 local function getClosestToCrosshair()
     local center = Camera.ViewportSize / 2
-    local centerX, centerY = center.X, center.Y
-    local shortestDistSq = Config.FOV * Config.FOV
-    local aimDistSq = Config.AimDistance * Config.AimDistance
-    local camPos = Camera.CFrame.Position
     local closestPart, predictedPos = nil, nil
+    local shortestDist = Config.FOV
+    local camPos = Camera.CFrame.Position
 
     local function checkTarget(model, isWhite)
         if isWhite or not model then return end
@@ -1569,34 +1862,21 @@ local function getClosestToCrosshair()
         local part = resolveAimPart(model)
         local hrp = model:FindFirstChild("HumanoidRootPart")
         if not (hum and hum.Health > 0 and part) then return end
-
-        local ppos = part.Position
-        local dx = camPos.X - ppos.X
-        local dy = camPos.Y - ppos.Y
-        local dz = camPos.Z - ppos.Z
-        if dx*dx + dy*dy + dz*dz > aimDistSq then return end
-
-        local screenPos, onScreen = Camera:WorldToViewportPoint(ppos)
+        if (camPos - part.Position).Magnitude > Config.AimDistance then return end
+        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
         if not onScreen then return end
-        local sdx = screenPos.X - centerX
-        local sdy = screenPos.Y - centerY
-        local distSq = sdx*sdx + sdy*sdy
-        if distSq >= shortestDistSq then return end
-
+        local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+        if dist >= shortestDist then return end
         if Config.WallCheck then
-            aimRayFilter[1] = LP.Character
-            aimRayFilter[2] = model
-            if workspace:Raycast(camPos, ppos - camPos, aimRayParams) then
-                return
-            end
+            aimRayParams.FilterDescendantsInstances = {LP.Character, model}
+            if Workspace:Raycast(camPos, part.Position - camPos, aimRayParams) then return end
         end
-
-        shortestDistSq = distSq
+        shortestDist = dist
         closestPart = part
         if Config.Prediction then
             predictedPos = computePrediction(part, hrp)
         else
-            predictedPos = ppos
+            predictedPos = part.Position
         end
     end
 
@@ -1621,7 +1901,40 @@ RunService:BindToRenderStep("AimAssistAim", Enum.RenderPriority.Camera.Value + 2
     end
 end)
 
--- ============ 启动 ============
+-- ================= 优化器初始化 + 扫描（后台跑，不阻塞 UI） =================
+task.spawn(function()
+    -- 后台 chunkedScan
+    chunkedScan(Workspace)
+    chunkedScan(Lighting)
+
+    -- DescendantAdded 监听
+    addConnection(Workspace.DescendantAdded:Connect(function(inst)
+        if #pendingQueue < 4000 then table.insert(pendingQueue, inst) end
+    end))
+
+    -- 初始状态应用
+    snapshotLighting()
+    refreshGlobalLighting()
+    applyPostFx(PerfState.MASTER and PerfState.POST_FX)
+    applyTerrain(PerfState.MASTER and PerfState.TERRAIN)
+
+    -- 初始剔除
+    task.defer(updateCulling)
+
+    -- Heartbeat：队列处理 + 定时剔除
+    local acc = 0
+    addConnection(RunService.Heartbeat:Connect(function(dt)
+        if isUnloaded then return end
+        acc += dt
+        processQueue()
+        if acc >= PERF.UPDATE_INTERVAL then
+            acc = 0
+            task.spawn(updateCulling)
+        end
+    end))
+end)
+
+-- ================= 队伍状态检测 =================
 task.defer(function()
     task.wait(2)
     local id = getTeamId(LP)
@@ -1636,4 +1949,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[性能优化版] 已注入。")
+print("[合并版] 已注入。")
