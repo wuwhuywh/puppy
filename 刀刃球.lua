@@ -1,4 +1,4 @@
--- [完整版] 顶部拖动空白 + 右上角缩小开关 + 白名单ZIndex修复 + 多队伍 + ESP(含距离调节) + 自瞄
+-- [完整版] 顶部拖动空白 + 右上角缩小开关 + 白名单ZIndex修复 + 多队伍 + ESP(含距离) + 碰撞箱 + 自瞄
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -10,9 +10,11 @@ local Camera = workspace.CurrentCamera
 local LP = Players.LocalPlayer
 
 local Config = {
-    Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
+    Enabled = true, AimPart = "Head", WallCheck = true,
     ESP = false, ESPMaxDistance = 300, FOV = 150, BulletSpeed = 1000, Prediction = true,
-    PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true
+    PredictMultiplier = 0.4, ShowTargetUI = true, TeamCheck = true,
+    -- 碰撞箱
+    Hitbox = false, HitboxPart = "Head", HitboxSize = 7,
 }
 
 -- ================= 队伍系统 Adapter =================
@@ -108,6 +110,43 @@ end
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+
+-- ================= 碰撞箱缓存 & 逻辑（来自 puppy.lua） =================
+local hitboxCache = {}
+
+local function applyHitbox(part)
+    if not Config.Hitbox or hitboxCache[part] then return end
+    hitboxCache[part] = {
+        Size = part.Size,
+        Transparency = part.Transparency,
+        CanCollide = part.CanCollide,
+    }
+    part.Size = Vector3.new(Config.HitboxSize, Config.HitboxSize, Config.HitboxSize)
+    part.Transparency = 0.6
+    part.CanCollide = false
+end
+
+local function cleanupHitbox(part)
+    local d = hitboxCache[part]
+    if not d then return end
+    part.Size = d.Size
+    part.Transparency = d.Transparency
+    part.CanCollide = d.CanCollide
+    hitboxCache[part] = nil
+end
+
+local function cleanupAllHitboxes()
+    for part in pairs(hitboxCache) do
+        cleanupHitbox(part)
+    end
+end
+
+local function shouldSkipHitbox(model)
+    if Players:GetPlayerFromCharacter(model) == LP then return true end
+    if isWhitelisted(model) then return true end
+    if Config.TeamCheck and isTeammate(model) then return true end
+    return false
+end
 
 -- ================= UI 构建 =================
 local ScreenGui = Instance.new("ScreenGui")
@@ -317,12 +356,10 @@ local function createToggle(labelText, initialValue, callback)
     end)
 end
 
-createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
-createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
-createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
+-- 面板顺序：透视 → 距离 → 预测 → 墙体 → 团队 → 准心锁 → 目标框 → 碰撞箱 → FOV → 瞄准部位 → 白名单
 createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end)
 
--- ===== ESP 距离调节 =====
+-- ESP 距离
 local ESPDistContainer = Instance.new("Frame")
 ESPDistContainer.Size = UDim2.new(1, 0, 0, 30)
 ESPDistContainer.BackgroundTransparency = 1
@@ -368,21 +405,109 @@ registerButton(ESPPlusBtn, function()
 end)
 
 createToggle("自动预判", Config.Prediction, function(v) Config.Prediction = v end)
-createToggle("身体锁定", Config.BodyLock, function(v) Config.BodyLock = v end)
+createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
+createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
+createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; updateFovUI() end)
 createToggle("显示目标框", Config.ShowTargetUI, function(v)
     Config.ShowTargetUI = v
     TargetFrame.Visible = v
 end)
 
--- ================= R6/R15 Part 解析 =================
-local function resolveAimPart(model)
-    if not model then return nil end
-    return model:FindFirstChild(Config.AimPart)
-        or model:FindFirstChild("Head")
-        or model:FindFirstChild("HumanoidRootPart")
-end
+-- ===== 碰撞箱 =====
+createToggle("碰撞箱", Config.Hitbox, function(v)
+    Config.Hitbox = v
+    if not v then cleanupAllHitboxes() end
+end)
 
--- ================= 面板其余控件 =================
+-- 碰撞箱大小
+local HitboxSizeContainer = Instance.new("Frame")
+HitboxSizeContainer.Size = UDim2.new(1, 0, 0, 30)
+HitboxSizeContainer.BackgroundTransparency = 1
+HitboxSizeContainer.LayoutOrder = getNewOrder()
+HitboxSizeContainer.Parent = MainScroll
+
+local HitboxSizeLabel = Instance.new("TextLabel", HitboxSizeContainer)
+HitboxSizeLabel.Size = UDim2.new(0, 120, 1, 0)
+HitboxSizeLabel.BackgroundTransparency = 1
+HitboxSizeLabel.Text = "碰撞箱大小: " .. Config.HitboxSize
+HitboxSizeLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+HitboxSizeLabel.TextXAlignment = Enum.TextXAlignment.Left
+HitboxSizeLabel.Font = Enum.Font.GothamBold
+HitboxSizeLabel.TextSize = 14
+
+local HBMinusBtn = Instance.new("TextButton", HitboxSizeContainer)
+HBMinusBtn.Size = UDim2.new(0, 35, 0, 28)
+HBMinusBtn.Position = UDim2.new(1, -85, 0, 1)
+HBMinusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+HBMinusBtn.Text = "-"
+HBMinusBtn.TextColor3 = Color3.new(1, 1, 1)
+HBMinusBtn.TextSize = 20
+HBMinusBtn.Font = Enum.Font.GothamBold
+Instance.new("UICorner", HBMinusBtn).CornerRadius = UDim.new(0, 6)
+
+local HBPlusBtn = Instance.new("TextButton", HitboxSizeContainer)
+HBPlusBtn.Size = UDim2.new(0, 45, 0, 28)
+HBPlusBtn.Position = UDim2.new(1, -45, 0, 1)
+HBPlusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+HBPlusBtn.Text = "+"
+HBPlusBtn.TextColor3 = Color3.new(1, 1, 1)
+HBPlusBtn.TextSize = 20
+HBPlusBtn.Font = Enum.Font.GothamBold
+Instance.new("UICorner", HBPlusBtn).CornerRadius = UDim.new(0, 6)
+
+registerButton(HBMinusBtn, function()
+    Config.HitboxSize = math.max(2, Config.HitboxSize - 1)
+    HitboxSizeLabel.Text = "碰撞箱大小: " .. Config.HitboxSize
+    -- 已放大的碰撞箱需要重新应用新尺寸
+    for part in pairs(hitboxCache) do
+        part.Size = Vector3.new(Config.HitboxSize, Config.HitboxSize, Config.HitboxSize)
+    end
+end)
+registerButton(HBPlusBtn, function()
+    Config.HitboxSize = math.min(30, Config.HitboxSize + 1)
+    HitboxSizeLabel.Text = "碰撞箱大小: " .. Config.HitboxSize
+    for part in pairs(hitboxCache) do
+        part.Size = Vector3.new(Config.HitboxSize, Config.HitboxSize, Config.HitboxSize)
+    end
+end)
+
+-- 碰撞箱部位切换：Head / HumanoidRootPart
+local HitboxPartContainer = Instance.new("Frame")
+HitboxPartContainer.Size = UDim2.new(1, 0, 0, 30)
+HitboxPartContainer.BackgroundTransparency = 1
+HitboxPartContainer.LayoutOrder = getNewOrder()
+HitboxPartContainer.Parent = MainScroll
+
+local HitboxPartLabel = Instance.new("TextLabel", HitboxPartContainer)
+HitboxPartLabel.Size = UDim2.new(0, 80, 1, 0)
+HitboxPartLabel.BackgroundTransparency = 1
+HitboxPartLabel.Text = "碰撞箱部位"
+HitboxPartLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+HitboxPartLabel.TextXAlignment = Enum.TextXAlignment.Left
+HitboxPartLabel.Font = Enum.Font.GothamBold
+HitboxPartLabel.TextSize = 14
+
+local HitboxPartBtn = Instance.new("TextButton", HitboxPartContainer)
+HitboxPartBtn.Size = UDim2.new(0, 130, 0, 24)
+HitboxPartBtn.Position = UDim2.new(1, -130, 0.5, -12)
+HitboxPartBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 255)
+HitboxPartBtn.Text = Config.HitboxPart
+HitboxPartBtn.TextColor3 = Color3.new(1, 1, 1)
+HitboxPartBtn.TextSize = 13
+HitboxPartBtn.Font = Enum.Font.GothamBold
+HitboxPartBtn.AutoButtonColor = false
+Instance.new("UICorner", HitboxPartBtn).CornerRadius = UDim.new(0, 6)
+
+local HitboxParts = {"Head", "HumanoidRootPart"}
+registerButton(HitboxPartBtn, function()
+    local idx = table.find(HitboxParts, Config.HitboxPart) or 1
+    idx = idx % #HitboxParts + 1
+    Config.HitboxPart = HitboxParts[idx]
+    HitboxPartBtn.Text = Config.HitboxPart
+    cleanupAllHitboxes() -- 切换部位时恢复所有已修改的部件
+end)
+
+-- FOV
 local FovContainer = Instance.new("Frame")
 FovContainer.Size = UDim2.new(1, 0, 0, 30)
 FovContainer.BackgroundTransparency = 1
@@ -429,6 +554,7 @@ registerButton(PlusBtn, function()
     updateFovUI()
 end)
 
+-- 瞄准部位：只保留 Head 和 Torso
 local AimPartContainer = Instance.new("Frame")
 AimPartContainer.Size = UDim2.new(1, 0, 0, 30)
 AimPartContainer.BackgroundTransparency = 1
@@ -455,7 +581,7 @@ AimPartBtn.Font = Enum.Font.GothamBold
 AimPartBtn.AutoButtonColor = false
 Instance.new("UICorner", AimPartBtn).CornerRadius = UDim.new(0, 6)
 
-local AimParts = {"Head", "Torso", "HumanoidRootPart"}
+local AimParts = {"Head", "Torso"}
 registerButton(AimPartBtn, function()
     local idx = table.find(AimParts, Config.AimPart) or 1
     idx = idx % #AimParts + 1
@@ -670,6 +796,7 @@ local function RefreshWhitelistUI()
         item.MouseButton1Click:Connect(function()
             Whitelist[inst] = nil
             RefreshWhitelistUI()
+            cleanupAllHitboxes() -- 白名单变化时恢复碰撞箱，避免误伤
         end)
     end
 end
@@ -802,6 +929,8 @@ local function UnloadAim()
     isUnloaded = true
     Config.Enabled = false
     Config.ESP = false
+    Config.Hitbox = false
+    cleanupAllHitboxes()
     for _, hl in pairs(activeHighlights) do
         if hl and hl.Parent then pcall(function() hl:Destroy() end) end
     end
@@ -850,6 +979,36 @@ task.spawn(function()
         task.wait(2)
     end
 end)
+
+-- ================= 碰撞箱循环（来自 puppy.lua） =================
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(0.5)
+        if Config.Hitbox then
+            for _, obj in ipairs(workspace:GetDescendants()) do
+                if obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") then
+                    local part = obj:FindFirstChild(Config.HitboxPart)
+                    if part then
+                        if shouldSkipHitbox(obj) then
+                            cleanupHitbox(part)
+                        else
+                            applyHitbox(part)
+                        end
+                    end
+                end
+            end
+        else
+            cleanupAllHitboxes()
+        end
+    end
+end)
+
+-- 角色移除时清理碰撞箱，防止残留
+addConnection(LP.CharacterAdded:Connect(function(char)
+    addConnection(char.DescendantRemoving:Connect(function(desc)
+        if desc:IsA("BasePart") then cleanupHitbox(desc) end
+    end))
+end))
 
 -- ================= ESP（含距离过滤） =================
 local function isWithinESPDistance(model)
@@ -977,10 +1136,6 @@ addConnection(RunService.RenderStepped:Connect(function()
     local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
     if not (target and aimPos and hrp) then return end
     Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, aimPos)
-    if Config.BodyLock then
-        local cur = hrp.Position
-        hrp.CFrame = CFrame.lookAt(cur, Vector3.new(aimPos.X, cur.Y, aimPos.Z))
-    end
 end))
 
 -- ================= 启动 =================
