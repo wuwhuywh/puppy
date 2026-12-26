@@ -1,4 +1,4 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制 + 碰撞箱(排除自身/队友/白名单 + 可调大小)
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制 + 碰撞箱(排除自身/队友/白名单 + 可调大小) + 距离自适应预判 + 重力补偿
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -13,7 +13,15 @@ local LP = Players.LocalPlayer
 local Config = {
     Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
     ESP = true, FOV = 150, BulletSpeed = 1000, Prediction = false,
-    PredictMultiplier = 0.4, ShowTargetUI = false, TeamCheck = true,
+    -- 预判配置
+    PredictMode = "distance",      -- "fixed" | "distance"
+    PredictMultiplier = 0.4,       -- fixed 模式系数
+    PredictMin = 0.4,              -- distance 模式近距离系数
+    PredictMax = 1.2,              -- distance 模式远距离系数
+    PredictDistanceScale = 250,    -- dist >= scale 时取 PredictMax
+    PredictGravity = false,        -- 重力下坠补偿
+    BulletGravity = 196,           -- 0 -> 用 workspace.Gravity
+    ShowTargetUI = false, TeamCheck = true,
     ShowSelfHP = true,
     ShowESPHealth = true,
     QuickInteract = true,
@@ -152,7 +160,7 @@ local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
 
--- ================= 交互加速（提前定义，确保 toggle 回调能捕获局部变量） =================
+-- ================= 交互加速 =================
 local function setInteractPrompt(prompt, enable)
     if enable then
         if prompt:GetAttribute("_QI_Hold") == nil then
@@ -193,7 +201,7 @@ task.spawn(function()
     end
 end)
 
--- ================= 碰撞箱 (Hitbox，排除自身/队友/白名单) =================
+-- ================= 碰撞箱 =================
 local hitboxCache = {}
 
 local function applyHitbox(part)
@@ -714,6 +722,7 @@ createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v 
 createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end, ESPGroupBody)
 createToggle("透视血条", Config.ShowESPHealth, function(v) Config.ShowESPHealth = v end, ESPGroupBody)
 createToggle("自动预判", Config.Prediction, function(v) Config.Prediction = v end)
+createToggle("重力预判", Config.PredictGravity, function(v) Config.PredictGravity = v end)
 createToggle("显示目标框", Config.ShowTargetUI, function(v)
     Config.ShowTargetUI = v
     TargetFrame.Visible = v
@@ -977,6 +986,51 @@ end)
 registerButton(AimDistPlus, function()
     Config.AimDistance = math.min(2000, Config.AimDistance + 50)
     AimDistLabel.Text = "自瞄距离: " .. Config.AimDistance
+end)
+
+-- ================= 预判距离尺度控件 =================
+local PDContainer = Instance.new("Frame")
+PDContainer.Size = UDim2.new(1, 0, 0, 30)
+PDContainer.BackgroundTransparency = 1
+PDContainer.LayoutOrder = getNewOrder()
+PDContainer.Parent = MainScroll
+
+local PDLabel = Instance.new("TextLabel", PDContainer)
+PDLabel.Size = UDim2.new(0, 140, 1, 0)
+PDLabel.BackgroundTransparency = 1
+PDLabel.Text = "预判距离尺度: " .. Config.PredictDistanceScale
+PDLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
+PDLabel.TextXAlignment = Enum.TextXAlignment.Left
+PDLabel.Font = Enum.Font.GothamBold
+PDLabel.TextSize = 14
+
+local PDMinus = Instance.new("TextButton", PDContainer)
+PDMinus.Size = UDim2.new(0, 35, 0, 28)
+PDMinus.Position = UDim2.new(1, -85, 0, 1)
+PDMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+PDMinus.Text = "-"
+PDMinus.TextColor3 = Color3.new(1, 1, 1)
+PDMinus.TextSize = 20
+PDMinus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", PDMinus).CornerRadius = UDim.new(0, 6)
+
+local PDPlus = Instance.new("TextButton", PDContainer)
+PDPlus.Size = UDim2.new(0, 45, 0, 28)
+PDPlus.Position = UDim2.new(1, -45, 0, 1)
+PDPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+PDPlus.Text = "+"
+PDPlus.TextColor3 = Color3.new(1, 1, 1)
+PDPlus.TextSize = 20
+PDPlus.Font = Enum.Font.GothamBold
+Instance.new("UICorner", PDPlus).CornerRadius = UDim.new(0, 6)
+
+registerButton(PDMinus, function()
+    Config.PredictDistanceScale = math.max(50, Config.PredictDistanceScale - 50)
+    PDLabel.Text = "预判距离尺度: " .. Config.PredictDistanceScale
+end)
+registerButton(PDPlus, function()
+    Config.PredictDistanceScale = math.min(2000, Config.PredictDistanceScale + 50)
+    PDLabel.Text = "预判距离尺度: " .. Config.PredictDistanceScale
 end)
 
 -- ================= 白名单输入 =================
@@ -1456,6 +1510,45 @@ task.spawn(function()
     end
 end)
 
+-- ================= 预判计算 =================
+local function computePrediction(part, hrp)
+    local src = Camera.CFrame.Position
+    local tgt = part.Position
+    if not src or not tgt then return tgt end
+
+    -- 速度源：HRP 优先，回退到 part 自身速度（对 NPC/载具更准）
+    local vel = Vector3.zero
+    if hrp then
+        vel = hrp.AssemblyLinearVelocity
+    elseif part:IsA("BasePart") then
+        vel = part.AssemblyLinearVelocity
+    end
+
+    local dist = (tgt - src).Magnitude
+    if dist < 1e-3 then return tgt end
+    local travelTime = dist / math.max(Config.BulletSpeed, 1)
+
+    -- 距离自适应系数
+    local mult
+    if Config.PredictMode == "distance" then
+        local t = math.clamp(dist / math.max(Config.PredictDistanceScale, 1), 0, 1)
+        mult = Config.PredictMin + (Config.PredictMax - Config.PredictMin) * t
+    else
+        mult = Config.PredictMultiplier
+    end
+
+    local predicted = tgt + vel * travelTime * mult
+
+    -- 重力下坠补偿（抛射体）
+    if Config.PredictGravity then
+        local g = Config.BulletGravity
+        if not g or g == 0 then g = workspace.Gravity end
+        predicted = predicted + Vector3.new(0, 0.5 * g * travelTime * travelTime, 0)
+    end
+
+    return predicted
+end
+
 -- ================= 自瞄 =================
 local function getClosestToCrosshair()
     local center = Camera.ViewportSize / 2
@@ -1492,9 +1585,9 @@ local function getClosestToCrosshair()
 
         shortestDist = dist
         closestPart = part
-        if Config.Prediction and hrp then
-            local travelTime = (part.Position - Camera.CFrame.Position).Magnitude / Config.BulletSpeed
-            predictedPos = part.Position + hrp.AssemblyLinearVelocity * travelTime * Config.PredictMultiplier
+
+        if Config.Prediction then
+            predictedPos = computePrediction(part, hrp)
         else
             predictedPos = part.Position
         end
@@ -1536,4 +1629,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[移动端适配版·距离控制+碰撞箱(排除自身/队友/白名单)+可调大小] 已注入。")
+print("[移动端适配版·距离自适应预判 + 重力补偿] 已注入。")
