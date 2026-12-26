@@ -1,4 +1,5 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制 + 碰撞箱(排除自身/队友/白名单 + 可调大小) + 距离自适应预判 + 重力补偿
+-- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制 + 碰撞箱 + 距离自适应预判 + 重力补偿
+-- 性能优化：alive/team 缓存、NPC扫描+碰撞箱合并、去全量 GetDescendants 定时循环
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -13,14 +14,13 @@ local LP = Players.LocalPlayer
 local Config = {
     Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
     ESP = true, FOV = 150, BulletSpeed = 1000, Prediction = false,
-    -- 预判配置
-    PredictMode = "distance",      -- "fixed" | "distance"
-    PredictMultiplier = 0.4,       -- fixed 模式系数
-    PredictMin = 0.4,              -- distance 模式近距离系数
-    PredictMax = 1.2,              -- distance 模式远距离系数
-    PredictDistanceScale = 250,    -- dist >= scale 时取 PredictMax
-    PredictGravity = false,        -- 重力下坠补偿
-    BulletGravity = 196,           -- 0 -> 用 workspace.Gravity
+    PredictMode = "distance",
+    PredictMultiplier = 0.4,
+    PredictMin = 0.4,
+    PredictMax = 1.2,
+    PredictDistanceScale = 250,
+    PredictGravity = false,
+    BulletGravity = 196,
     ShowTargetUI = false, TeamCheck = true,
     ShowSelfHP = true,
     ShowESPHealth = true,
@@ -28,7 +28,6 @@ local Config = {
     NightVision = false,
     ESPDistance = 300,
     AimDistance = 300,
-    -- 碰撞箱
     Hitbox = true,
     HitboxPart = "Head",
     HitboxSize = Vector3.new(7, 7, 7),
@@ -87,43 +86,68 @@ local function getTeamId(inst)
     return nil
 end
 
+-- isTeammate 缓存（0.5s）
+local teamCache = setmetatable({}, {__mode = "k"})
 local function isTeammate(inst)
+    if not inst then return false end
+    local now = os.clock()
+    local c = teamCache[inst]
+    if c and (now - c.t) < 0.5 then return c.result end
     local myId = getTeamId(LP)
-    if not myId then return false end
-    local targetId = getTeamId(inst)
-    return targetId ~= nil and targetId == myId
+    local result = false
+    if myId then
+        local targetId = getTeamId(inst)
+        result = targetId ~= nil and targetId == myId
+    end
+    teamCache[inst] = {t = now, result = result}
+    return result
 end
 
--- ================= 存活判定 =================
+-- ================= 存活判定（0.15s 缓存） =================
+local aliveCache = setmetatable({}, {__mode = "k"})
 local function isEntityAlive(model)
     if not model or not model.Parent then return false end
+    local now = os.clock()
+    local c = aliveCache[model]
+    if c and (now - c.t) < 0.15 then return c.alive end
+
+    local alive = true
     local hum = model:FindFirstChildOfClass("Humanoid")
-    if not hum or hum.Health <= 0 then return false end
-
-    local ok, state = pcall(function() return hum:GetState() end)
-    if ok and state == Enum.HumanoidStateType.Dead then return false end
-
-    local attrs = {model, hum}
-    local hrp = model:FindFirstChild("HumanoidRootPart")
-    if hrp then table.insert(attrs, hrp) end
-
-    for _, obj in ipairs(attrs) do
-        for _, k in ipairs({"Dead","IsDead","isDead","Killed","IsKilled","DBNO"}) do
-            if obj:GetAttribute(k) == true then return false end
-        end
-        for _, k in ipairs({"Alive","IsAlive","isAlive"}) do
-            if obj:GetAttribute(k) == false then return false end
-        end
-        for _, k in ipairs({"Health","HP","hp"}) do
-            local v = obj:GetAttribute(k)
-            if type(v) == "number" and v <= 0 then return false end
+    if not hum or hum.Health <= 0 then
+        alive = false
+    else
+        local ok, state = pcall(function() return hum:GetState() end)
+        if ok and state == Enum.HumanoidStateType.Dead then
+            alive = false
+        else
+            local attrs = {model, hum}
+            local hrp = model:FindFirstChild("HumanoidRootPart")
+            if hrp then table.insert(attrs, hrp) end
+            for _, obj in ipairs(attrs) do
+                for _, k in ipairs({"Dead","IsDead","isDead","Killed","IsKilled","DBNO"}) do
+                    if obj:GetAttribute(k) == true then alive = false; break end
+                end
+                if not alive then break end
+                for _, k in ipairs({"Alive","IsAlive","isAlive"}) do
+                    if obj:GetAttribute(k) == false then alive = false; break end
+                end
+                if not alive then break end
+                for _, k in ipairs({"Health","HP","hp"}) do
+                    local v = obj:GetAttribute(k)
+                    if type(v) == "number" and v <= 0 then alive = false; break end
+                end
+                if not alive then break end
+            end
+            if alive then
+                for _, tag in ipairs({"Dead","Corpse","Ragdoll","Killed"}) do
+                    if CollectionService:HasTag(model, tag) then alive = false; break end
+                end
+            end
         end
     end
 
-    for _, tag in ipairs({"Dead","Corpse","Ragdoll","Killed"}) do
-        if CollectionService:HasTag(model, tag) then return false end
-    end
-    return true
+    aliveCache[model] = {t = now, alive = alive}
+    return alive
 end
 
 -- ================= 白名单 =================
@@ -160,7 +184,16 @@ local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
 
--- ================= 交互加速 =================
+-- cleanupESPHealth 提前定义（透视血条 toggle 会用到）
+local function cleanupESPHealth()
+    for _, d in ipairs(workspace:GetDescendants()) do
+        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
+            d:Destroy()
+        end
+    end
+end
+
+-- ================= 交互加速（仅事件驱动，不扫全量） =================
 local function setInteractPrompt(prompt, enable)
     if enable then
         if prompt:GetAttribute("_QI_Hold") == nil then
@@ -194,15 +227,13 @@ addConnection(workspace.DescendantAdded:Connect(function(d)
     end
 end))
 
-task.spawn(function()
-    while not isUnloaded do
-        task.wait(0.4)
-        if Config.QuickInteract then sweepInteract(true) end
-    end
-end)
+-- 启动时若开启则扫一次
+if Config.QuickInteract then
+    task.defer(function() sweepInteract(true) end)
+end
 
 -- ================= 碰撞箱 =================
-local hitboxCache = {}
+local hitboxCache = setmetatable({}, {__mode = "k"})
 
 local function applyHitbox(part)
     if not Config.Hitbox or hitboxCache[part] then return end
@@ -237,26 +268,6 @@ local function shouldSkipHitbox(model)
     if Config.TeamCheck and isTeammate(model) then return true end
     return false
 end
-
-task.spawn(function()
-    while not isUnloaded do
-        task.wait(0.5)
-        if Config.Hitbox then
-            for _, obj in ipairs(workspace:GetDescendants()) do
-                if obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") then
-                    local head = obj:FindFirstChild(Config.HitboxPart)
-                    if head then
-                        if shouldSkipHitbox(obj) then
-                            cleanupHitbox(head)
-                        else
-                            applyHitbox(head)
-                        end
-                    end
-                end
-            end
-        end
-    end
-end)
 
 addConnection(LP.CharacterAdded:Connect(function(char)
     addConnection(char.DescendantRemoving:Connect(function(desc)
@@ -720,7 +731,10 @@ createToggle("准心锁", Config.Enabled, function(v) Config.Enabled = v; update
 createToggle("团队检测", Config.TeamCheck, function(v) Config.TeamCheck = v end)
 createToggle("墙体检测", Config.WallCheck, function(v) Config.WallCheck = v end)
 createToggle("透视 (ESP)", Config.ESP, function(v) Config.ESP = v end, ESPGroupBody)
-createToggle("透视血条", Config.ShowESPHealth, function(v) Config.ShowESPHealth = v end, ESPGroupBody)
+createToggle("透视血条", Config.ShowESPHealth, function(v)
+    Config.ShowESPHealth = v
+    if not v then cleanupESPHealth() end
+end, ESPGroupBody)
 createToggle("自动预判", Config.Prediction, function(v) Config.Prediction = v end)
 createToggle("重力预判", Config.PredictGravity, function(v) Config.PredictGravity = v end)
 createToggle("显示目标框", Config.ShowTargetUI, function(v)
@@ -1277,15 +1291,7 @@ task.spawn(function()
     end
 end)
 
--- ================= 卸载 & ESP 清理 =================
-local function cleanupESPHealth()
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-            d:Destroy()
-        end
-    end
-end
-
+-- ================= ESP 清理 =================
 local function removeESP(model)
     if not model then return end
     if activeHighlights[model] then
@@ -1335,9 +1341,12 @@ end
 registerButton(UnloadBtn, UnloadAim)
 getgenv().UnloadAim = UnloadAim
 
--- ================= NPC 扫描 =================
+-- ================= NPC 扫描 + 碰撞箱（合并为 1 个循环，1s） =================
 task.spawn(function()
     while not isUnloaded do
+        task.wait(1)
+
+        -- 1) NPC 缓存
         local newCache = {}
         for _, obj in ipairs(workspace:GetDescendants()) do
             if obj:IsA("Model") and obj ~= LP.Character then
@@ -1358,7 +1367,27 @@ task.spawn(function()
             end
         end
         NPCCache = newCache
-        task.wait(0.5)
+
+        -- 2) 碰撞箱（玩家 + NPC）
+        if Config.Hitbox then
+            local function handleModel(model)
+                if not model or not model.Parent then return end
+                local head = model:FindFirstChild(Config.HitboxPart)
+                if not head then return end
+                if shouldSkipHitbox(model) then
+                    cleanupHitbox(head)
+                else
+                    applyHitbox(head)
+                end
+            end
+
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LP and p.Character then handleModel(p.Character) end
+            end
+            for _, npc in ipairs(NPCCache) do
+                handleModel(npc)
+            end
+        end
     end
 end)
 
@@ -1495,17 +1524,8 @@ task.spawn(function()
                     removeESP(model)
                 end
             end
-            for _, d in ipairs(workspace:GetDescendants()) do
-                if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-                    local m = d:FindFirstAncestorOfClass("Model")
-                    if (not Config.ShowESPHealth) or (not m) or (not seen[m]) or (not isEntityAlive(m)) then
-                        d:Destroy()
-                    end
-                end
-            end
         else
             for model in pairs(activeHighlights) do removeESP(model) end
-            cleanupESPHealth()
         end
     end
 end)
@@ -1516,7 +1536,6 @@ local function computePrediction(part, hrp)
     local tgt = part.Position
     if not src or not tgt then return tgt end
 
-    -- 速度源：HRP 优先，回退到 part 自身速度（对 NPC/载具更准）
     local vel = Vector3.zero
     if hrp then
         vel = hrp.AssemblyLinearVelocity
@@ -1528,7 +1547,6 @@ local function computePrediction(part, hrp)
     if dist < 1e-3 then return tgt end
     local travelTime = dist / math.max(Config.BulletSpeed, 1)
 
-    -- 距离自适应系数
     local mult
     if Config.PredictMode == "distance" then
         local t = math.clamp(dist / math.max(Config.PredictDistanceScale, 1), 0, 1)
@@ -1539,7 +1557,6 @@ local function computePrediction(part, hrp)
 
     local predicted = tgt + vel * travelTime * mult
 
-    -- 重力下坠补偿（抛射体）
     if Config.PredictGravity then
         local g = Config.BulletGravity
         if not g or g == 0 then g = workspace.Gravity end
@@ -1550,10 +1567,16 @@ local function computePrediction(part, hrp)
 end
 
 -- ================= 自瞄 =================
+-- 复用 RaycastParams
+local aimRayParams = RaycastParams.new()
+aimRayParams.FilterType = Enum.RaycastFilterType.Exclude
+aimRayParams.IgnoreWater = true
+
 local function getClosestToCrosshair()
     local center = Camera.ViewportSize / 2
     local closestPart, predictedPos = nil, nil
     local shortestDist = Config.FOV
+    local camPos = Camera.CFrame.Position
 
     local function checkTarget(model, isWhite)
         if isWhite or not model then return end
@@ -1564,24 +1587,19 @@ local function getClosestToCrosshair()
         local hrp = model:FindFirstChild("HumanoidRootPart")
         if not (hum and hum.Health > 0 and part) then return end
 
-        if (Camera.CFrame.Position - part.Position).Magnitude > Config.AimDistance then return end
+        if (camPos - part.Position).Magnitude > Config.AimDistance then return end
 
         local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
         if not onScreen then return end
         local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
         if dist >= shortestDist then return end
 
-        local visible = true
         if Config.WallCheck then
-            local rp = RaycastParams.new()
-            rp.FilterDescendantsInstances = {LP.Character, model}
-            rp.FilterType = Enum.RaycastFilterType.Exclude
-            rp.IgnoreWater = true
-            if workspace:Raycast(Camera.CFrame.Position, part.Position - Camera.CFrame.Position, rp) then
-                visible = false
+            aimRayParams.FilterDescendantsInstances = {LP.Character, model}
+            if workspace:Raycast(camPos, part.Position - camPos, aimRayParams) then
+                return
             end
         end
-        if not visible then return end
 
         shortestDist = dist
         closestPart = part
@@ -1629,4 +1647,4 @@ end)
 
 updateFovUI()
 RefreshWhitelistUI()
-print("[移动端适配版·距离自适应预判 + 重力补偿] 已注入。")
+print("[性能优化版] 已注入。")
