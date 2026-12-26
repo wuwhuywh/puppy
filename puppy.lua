@@ -1,5 +1,4 @@
--- [移动端适配版] 死亡清理 + 自定义死亡判定 + 顶部拖动 + 右侧顶部缩小开关 + 白名单修复 + 自身HP + ESP血条(可开关) + 透视类折叠 + 部位切换 + 交互加速 + 夜视 + 距离控制 + 碰撞箱 + 距离自适应预判 + 重力补偿
--- 性能优化：alive/team 缓存、NPC扫描+碰撞箱合并、去全量 GetDescendants 定时循环
+-- [移动端适配 + 性能优化整合版]
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players = game:GetService("Players")
@@ -11,29 +10,50 @@ local Lighting = game:GetService("Lighting")
 local Camera = workspace.CurrentCamera
 local LP = Players.LocalPlayer
 
+-- ============ 性能参数 ============
+local CONFIG = {
+    SCAN_CHUNK          = 500,   -- 分片扫描每片节点数
+    NPC_EVENT_BATCH     = 0.3,   -- DescendantAdded 批量消费间隔
+    NPC_REBUILD         = 1.0,   -- NPCCache 重建间隔
+    ESP_INTERVAL        = 0.25,  -- ESP 循环间隔
+    TARGET_UI_INTERVAL  = 0.15,  -- 目标框刷新
+    WL_REFRESH_DELAY    = 0.1,   -- 白名单 UI 节流
+}
+
 local Config = {
     Enabled = true, AimPart = "Head", BodyLock = true, WallCheck = true,
     ESP = true, FOV = 150, BulletSpeed = 1000, Prediction = false,
     PredictMode = "distance",
-    PredictMultiplier = 0.4,
-    PredictMin = 0.4,
-    PredictMax = 1.2,
-    PredictDistanceScale = 250,
-    PredictGravity = false,
-    BulletGravity = 196,
-    ShowTargetUI = false, TeamCheck = true,
-    ShowSelfHP = true,
-    ShowESPHealth = true,
-    QuickInteract = true,
-    NightVision = false,
-    ESPDistance = 300,
-    AimDistance = 300,
-    Hitbox = true,
-    HitboxPart = "Head",
-    HitboxSize = Vector3.new(7, 7, 7),
+    PredictMultiplier = 0.4, PredictMin = 0.4, PredictMax = 1.2,
+    PredictDistanceScale = 250, PredictGravity = false, BulletGravity = 196,
+    ShowTargetUI = false, TeamCheck = true, ShowSelfHP = true,
+    ShowESPHealth = true, QuickInteract = true, NightVision = false,
+    ESPDistance = 300, AimDistance = 300,
+    Hitbox = true, HitboxPart = "Head", HitboxSize = Vector3.new(7, 7, 7),
 }
 
--- ================= 队伍系统 Adapter =================
+-- ============ 分片扫描工具 ============
+local function chunkedScan(root, visitor)
+    local stack = { root }
+    local count = 0
+    while #stack > 0 and not isUnloaded do
+        local node = table.remove(stack)
+        local ok, children = pcall(function() return node:GetChildren() end)
+        if ok then
+            for _, child in ipairs(children) do
+                table.insert(stack, child)
+                visitor(child)
+                count += 1
+                if count >= CONFIG.SCAN_CHUNK then
+                    count = 0
+                    task.wait()
+                end
+            end
+        end
+    end
+end
+
+-- ============ 队伍系统 Adapter ============
 local function asPlayer(inst)
     if not inst or typeof(inst) ~= "Instance" then return nil end
     if inst:IsA("Player") then return inst end
@@ -86,7 +106,6 @@ local function getTeamId(inst)
     return nil
 end
 
--- isTeammate 缓存（0.5s）
 local teamCache = setmetatable({}, {__mode = "k"})
 local function isTeammate(inst)
     if not inst then return false end
@@ -103,7 +122,7 @@ local function isTeammate(inst)
     return result
 end
 
--- ================= 存活判定（0.15s 缓存） =================
+-- ============ 存活判定（0.15s 缓存） ============
 local aliveCache = setmetatable({}, {__mode = "k"})
 local function isEntityAlive(model)
     if not model or not model.Parent then return false end
@@ -150,7 +169,7 @@ local function isEntityAlive(model)
     return alive
 end
 
--- ================= 白名单 =================
+-- ============ 白名单 ============
 local Whitelist = setmetatable({}, {__mode = "k"})
 
 local function resolveEntity(inst)
@@ -182,18 +201,33 @@ end
 
 local Connections = {}
 local function addConnection(c) table.insert(Connections, c) end
-local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+local isUnloaded = false
+local activeHighlights = {}      -- model -> Highlight（缓存，避免 FindFirstChild）
+local espHealthBillboards = {}   -- model -> BillboardGui（缓存）
+local ButtonRegistry = {}
+local NPCCache = {}              -- 数组视图，外部遍历
+local NPCSet = setmetatable({}, {__mode = "k"}) -- 集合视图
 
--- cleanupESPHealth 提前定义（透视血条 toggle 会用到）
+-- ============ 白名单 UI 节流 ============
+local wlRefreshPending = false
+local function requestWLRefresh()
+    if wlRefreshPending then return end
+    wlRefreshPending = true
+    task.delay(CONFIG.WL_REFRESH_DELAY, function()
+        wlRefreshPending = false
+        if _G.__refreshWhitelistUI then _G.__refreshWhitelistUI() end
+    end)
+end
+
+-- ============ ESP 血条清理（注册表版） ============
 local function cleanupESPHealth()
-    for _, d in ipairs(workspace:GetDescendants()) do
-        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-            d:Destroy()
-        end
+    for model, bb in pairs(espHealthBillboards) do
+        if bb and bb.Parent then bb:Destroy() end
+        espHealthBillboards[model] = nil
     end
 end
 
--- ================= 交互加速（仅事件驱动，不扫全量） =================
+-- ============ 交互加速（事件驱动 + 分片首次扫描） ============
 local function setInteractPrompt(prompt, enable)
     if enable then
         if prompt:GetAttribute("_QI_Hold") == nil then
@@ -214,11 +248,11 @@ local function setInteractPrompt(prompt, enable)
 end
 
 local function sweepInteract(enable)
-    for _, d in ipairs(workspace:GetDescendants()) do
+    chunkedScan(workspace, function(d)
         if d:IsA("ProximityPrompt") then
             setInteractPrompt(d, enable)
         end
-    end
+    end)
 end
 
 addConnection(workspace.DescendantAdded:Connect(function(d)
@@ -227,12 +261,11 @@ addConnection(workspace.DescendantAdded:Connect(function(d)
     end
 end))
 
--- 启动时若开启则扫一次
 if Config.QuickInteract then
     task.defer(function() sweepInteract(true) end)
 end
 
--- ================= 碰撞箱 =================
+-- ============ 碰撞箱 ============
 local hitboxCache = setmetatable({}, {__mode = "k"})
 
 local function applyHitbox(part)
@@ -275,7 +308,7 @@ addConnection(LP.CharacterAdded:Connect(function(char)
     end))
 end))
 
--- ================= 夜视 =================
+-- ============ 夜视 ============
 local nvOriginals, nvCC = nil, nil
 
 local function setNightVision(enable)
@@ -320,7 +353,7 @@ local function setNightVision(enable)
     end
 end
 
--- ================= UI 构建 =================
+-- ============ UI 构建（与原文一致） ============
 local ScreenGui = Instance.new("ScreenGui")
 ScreenGui.Name = "AimAssistUI"
 ScreenGui.ResetOnSpawn = false
@@ -371,7 +404,7 @@ TargetDisplay.Text = "当前瞄准: 无"
 TargetDisplay.ZIndex = 21
 TargetDisplay.Parent = TargetFrame
 
--- ================= 自身血量 HUD =================
+-- ============ 自身血量 HUD ============
 local SelfHPFrame = Instance.new("Frame")
 SelfHPFrame.Name = "SelfHPFrame"
 SelfHPFrame.Size = UDim2.new(0, 220, 0, 40)
@@ -538,7 +571,7 @@ Instance.new("UICorner", BallBtn).CornerRadius = UDim.new(1, 0)
 
 local NameBox
 
--- ================= 拖拽 & 点击 =================
+-- ============ 拖拽 ============
 local dragging, dragStart, startPos, dragDistance = false, nil, nil, 0
 local currentTouchedBtn, draggingGui = nil, nil
 
@@ -558,7 +591,6 @@ addConnection(UserInputService.InputBegan:Connect(function(input)
     if input.UserInputType ~= Enum.UserInputType.MouseButton1
        and input.UserInputType ~= Enum.UserInputType.Touch then return end
     local point = input.Position
-
     if NameBox and isPointInGui(NameBox, point) then return end
 
     for _, data in ipairs(ButtonRegistry) do
@@ -630,7 +662,7 @@ registerButton(BallBtn, function()
     Panel.Position = BallBtn.Position
 end)
 
--- ================= 控件生成 =================
+-- ============ 控件生成（与原文一致） ============
 local currentLayoutOrder = 1
 local function getNewOrder() currentLayoutOrder += 1 return currentLayoutOrder end
 
@@ -687,7 +719,7 @@ local function createToggle(labelText, initialValue, callback, parentOverride)
     }
 end
 
--- ================= 透视类折叠组 =================
+-- ============ 透视类折叠组 ============
 local ESPGroupHeader = Instance.new("TextButton")
 ESPGroupHeader.Size = UDim2.new(1, 0, 0, 28)
 ESPGroupHeader.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
@@ -747,7 +779,7 @@ createToggle("显示自身血量", Config.ShowSelfHP, function(v)
 end)
 createToggle("交互加速", Config.QuickInteract, function(v)
     Config.QuickInteract = v
-    sweepInteract(v)
+    task.defer(function() sweepInteract(v) end)
 end)
 createToggle("夜视", Config.NightVision, function(v)
     Config.NightVision = v
@@ -759,7 +791,7 @@ local hitboxToggle = createToggle("碰撞箱", Config.Hitbox, function(v)
     if not v then cleanupAllHitboxes() end
 end)
 
--- ================= 碰撞箱大小控件 =================
+-- ============ 碰撞箱大小控件 ============
 local HitboxSizeContainer = Instance.new("Frame")
 HitboxSizeContainer.Size = UDim2.new(1, 0, 0, 30)
 HitboxSizeContainer.BackgroundTransparency = 1
@@ -804,12 +836,8 @@ local function setHitboxSize(newSize)
     end
 end
 
-registerButton(HBMinus, function()
-    setHitboxSize(Config.HitboxSize.X - 1)
-end)
-registerButton(HBPlus, function()
-    setHitboxSize(Config.HitboxSize.X + 1)
-end)
+registerButton(HBMinus, function() setHitboxSize(Config.HitboxSize.X - 1) end)
+registerButton(HBPlus, function() setHitboxSize(Config.HitboxSize.X + 1) end)
 
 addConnection(UserInputService.InputBegan:Connect(function(input, gpe)
     if gpe then return end
@@ -837,7 +865,7 @@ registerButton(AimPartBtn, function()
     AimPartBtn.Text = "瞄准部位: " .. (Config.AimPart == "Head" and "头" or "胸")
 end)
 
--- ================= R6/R15 Part 解析 =================
+-- ============ R6/R15 Part 解析 ============
 local function resolveAimPart(model)
     if not model then return nil end
     if Config.AimPart == "Chest" then
@@ -853,7 +881,7 @@ local function resolveAimPart(model)
     end
 end
 
--- ================= 距离辅助 =================
+-- ============ 距离辅助（平方距离） ============
 local function getEntityRootPos(model)
     local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
     return root and root.Position
@@ -862,192 +890,90 @@ end
 local function isWithinESPRange(model)
     local pos = getEntityRootPos(model)
     if not pos then return false end
-    return (Camera.CFrame.Position - pos).Magnitude <= Config.ESPDistance
+    local cp = Camera.CFrame.Position
+    local dx, dy, dz = pos.X - cp.X, pos.Y - cp.Y, pos.Z - cp.Z
+    local dSq = dx*dx + dy*dy + dz*dz
+    local r = Config.ESPDistance
+    return dSq <= r * r
 end
 
--- ================= FOV 控件 =================
-local FovContainer = Instance.new("Frame")
-FovContainer.Size = UDim2.new(1, 0, 0, 30)
-FovContainer.BackgroundTransparency = 1
-FovContainer.LayoutOrder = getNewOrder()
-FovContainer.Parent = MainScroll
+-- ============ FOV / ESP距离 / 自瞄距离 / 预判尺度 控件 ============
+local function makeStepper(parent, labelPrefix, initialText, minusCb, plusCb)
+    local container = Instance.new("Frame")
+    container.Size = UDim2.new(1, 0, 0, 30)
+    container.BackgroundTransparency = 1
+    container.LayoutOrder = getNewOrder()
+    container.Parent = parent
 
-local FovLabel = Instance.new("TextLabel", FovContainer)
-FovLabel.Size = UDim2.new(0, 80, 1, 0)
-FovLabel.BackgroundTransparency = 1
-FovLabel.Text = "FOV: " .. Config.FOV
-FovLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
-FovLabel.TextXAlignment = Enum.TextXAlignment.Left
-FovLabel.Font = Enum.Font.GothamBold
-FovLabel.TextSize = 14
+    local lbl = Instance.new("TextLabel", container)
+    lbl.Size = UDim2.new(0, 140, 1, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = initialText
+    lbl.TextColor3 = Color3.fromRGB(230, 230, 230)
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 14
 
-local MinusBtn = Instance.new("TextButton", FovContainer)
-MinusBtn.Size = UDim2.new(0, 35, 0, 28)
-MinusBtn.Position = UDim2.new(1, -85, 0, 1)
-MinusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-MinusBtn.Text = "-"
-MinusBtn.TextColor3 = Color3.new(1, 1, 1)
-MinusBtn.TextSize = 20
-MinusBtn.Font = Enum.Font.GothamBold
-Instance.new("UICorner", MinusBtn).CornerRadius = UDim.new(0, 6)
+    local minus = Instance.new("TextButton", container)
+    minus.Size = UDim2.new(0, 35, 0, 28)
+    minus.Position = UDim2.new(1, -85, 0, 1)
+    minus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    minus.Text = "-"
+    minus.TextColor3 = Color3.new(1, 1, 1)
+    minus.TextSize = 20
+    minus.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", minus).CornerRadius = UDim.new(0, 6)
 
-local PlusBtn = Instance.new("TextButton", FovContainer)
-PlusBtn.Size = UDim2.new(0, 45, 0, 28)
-PlusBtn.Position = UDim2.new(1, -45, 0, 1)
-PlusBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-PlusBtn.Text = "+"
-PlusBtn.TextColor3 = Color3.new(1, 1, 1)
-PlusBtn.TextSize = 20
-PlusBtn.Font = Enum.Font.GothamBold
-Instance.new("UICorner", PlusBtn).CornerRadius = UDim.new(0, 6)
+    local plus = Instance.new("TextButton", container)
+    plus.Size = UDim2.new(0, 45, 0, 28)
+    plus.Position = UDim2.new(1, -45, 0, 1)
+    plus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
+    plus.Text = "+"
+    plus.TextColor3 = Color3.new(1, 1, 1)
+    plus.TextSize = 20
+    plus.Font = Enum.Font.GothamBold
+    Instance.new("UICorner", plus).CornerRadius = UDim.new(0, 6)
 
-registerButton(MinusBtn, function()
+    registerButton(minus, function() minusCb(lbl) end)
+    registerButton(plus, function() plusCb(lbl) end)
+    return lbl
+end
+
+makeStepper(MainScroll, "fov", "FOV: " .. Config.FOV, function(lbl)
     Config.FOV = math.max(20, Config.FOV - 20)
-    FovLabel.Text = "FOV: " .. Config.FOV
+    lbl.Text = "FOV: " .. Config.FOV
     updateFovUI()
-end)
-registerButton(PlusBtn, function()
+end, function(lbl)
     Config.FOV = math.min(500, Config.FOV + 20)
-    FovLabel.Text = "FOV: " .. Config.FOV
+    lbl.Text = "FOV: " .. Config.FOV
     updateFovUI()
 end)
 
--- ================= ESP 距离控件 =================
-local ESPDistContainer = Instance.new("Frame")
-ESPDistContainer.Size = UDim2.new(1, 0, 0, 30)
-ESPDistContainer.BackgroundTransparency = 1
-ESPDistContainer.LayoutOrder = getNewOrder()
-ESPDistContainer.Parent = MainScroll
-
-local ESPDistLabel = Instance.new("TextLabel", ESPDistContainer)
-ESPDistLabel.Size = UDim2.new(0, 120, 1, 0)
-ESPDistLabel.BackgroundTransparency = 1
-ESPDistLabel.Text = "ESP距离: " .. Config.ESPDistance
-ESPDistLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
-ESPDistLabel.TextXAlignment = Enum.TextXAlignment.Left
-ESPDistLabel.Font = Enum.Font.GothamBold
-ESPDistLabel.TextSize = 14
-
-local ESPDistMinus = Instance.new("TextButton", ESPDistContainer)
-ESPDistMinus.Size = UDim2.new(0, 35, 0, 28)
-ESPDistMinus.Position = UDim2.new(1, -85, 0, 1)
-ESPDistMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-ESPDistMinus.Text = "-"
-ESPDistMinus.TextColor3 = Color3.new(1, 1, 1)
-ESPDistMinus.TextSize = 20
-ESPDistMinus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", ESPDistMinus).CornerRadius = UDim.new(0, 6)
-
-local ESPDistPlus = Instance.new("TextButton", ESPDistContainer)
-ESPDistPlus.Size = UDim2.new(0, 45, 0, 28)
-ESPDistPlus.Position = UDim2.new(1, -45, 0, 1)
-ESPDistPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-ESPDistPlus.Text = "+"
-ESPDistPlus.TextColor3 = Color3.new(1, 1, 1)
-ESPDistPlus.TextSize = 20
-ESPDistPlus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", ESPDistPlus).CornerRadius = UDim.new(0, 6)
-
-registerButton(ESPDistMinus, function()
+makeStepper(MainScroll, "espd", "ESP距离: " .. Config.ESPDistance, function(lbl)
     Config.ESPDistance = math.max(100, Config.ESPDistance - 100)
-    ESPDistLabel.Text = "ESP距离: " .. Config.ESPDistance
-end)
-registerButton(ESPDistPlus, function()
+    lbl.Text = "ESP距离: " .. Config.ESPDistance
+end, function(lbl)
     Config.ESPDistance = math.min(5000, Config.ESPDistance + 100)
-    ESPDistLabel.Text = "ESP距离: " .. Config.ESPDistance
+    lbl.Text = "ESP距离: " .. Config.ESPDistance
 end)
 
--- ================= 自瞄距离控件 =================
-local AimDistContainer = Instance.new("Frame")
-AimDistContainer.Size = UDim2.new(1, 0, 0, 30)
-AimDistContainer.BackgroundTransparency = 1
-AimDistContainer.LayoutOrder = getNewOrder()
-AimDistContainer.Parent = MainScroll
-
-local AimDistLabel = Instance.new("TextLabel", AimDistContainer)
-AimDistLabel.Size = UDim2.new(0, 120, 1, 0)
-AimDistLabel.BackgroundTransparency = 1
-AimDistLabel.Text = "自瞄距离: " .. Config.AimDistance
-AimDistLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
-AimDistLabel.TextXAlignment = Enum.TextXAlignment.Left
-AimDistLabel.Font = Enum.Font.GothamBold
-AimDistLabel.TextSize = 14
-
-local AimDistMinus = Instance.new("TextButton", AimDistContainer)
-AimDistMinus.Size = UDim2.new(0, 35, 0, 28)
-AimDistMinus.Position = UDim2.new(1, -85, 0, 1)
-AimDistMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-AimDistMinus.Text = "-"
-AimDistMinus.TextColor3 = Color3.new(1, 1, 1)
-AimDistMinus.TextSize = 20
-AimDistMinus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", AimDistMinus).CornerRadius = UDim.new(0, 6)
-
-local AimDistPlus = Instance.new("TextButton", AimDistContainer)
-AimDistPlus.Size = UDim2.new(0, 45, 0, 28)
-AimDistPlus.Position = UDim2.new(1, -45, 0, 1)
-AimDistPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-AimDistPlus.Text = "+"
-AimDistPlus.TextColor3 = Color3.new(1, 1, 1)
-AimDistPlus.TextSize = 20
-AimDistPlus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", AimDistPlus).CornerRadius = UDim.new(0, 6)
-
-registerButton(AimDistMinus, function()
+makeStepper(MainScroll, "aimd", "自瞄距离: " .. Config.AimDistance, function(lbl)
     Config.AimDistance = math.max(50, Config.AimDistance - 50)
-    AimDistLabel.Text = "自瞄距离: " .. Config.AimDistance
-end)
-registerButton(AimDistPlus, function()
+    lbl.Text = "自瞄距离: " .. Config.AimDistance
+end, function(lbl)
     Config.AimDistance = math.min(2000, Config.AimDistance + 50)
-    AimDistLabel.Text = "自瞄距离: " .. Config.AimDistance
+    lbl.Text = "自瞄距离: " .. Config.AimDistance
 end)
 
--- ================= 预判距离尺度控件 =================
-local PDContainer = Instance.new("Frame")
-PDContainer.Size = UDim2.new(1, 0, 0, 30)
-PDContainer.BackgroundTransparency = 1
-PDContainer.LayoutOrder = getNewOrder()
-PDContainer.Parent = MainScroll
-
-local PDLabel = Instance.new("TextLabel", PDContainer)
-PDLabel.Size = UDim2.new(0, 140, 1, 0)
-PDLabel.BackgroundTransparency = 1
-PDLabel.Text = "预判距离尺度: " .. Config.PredictDistanceScale
-PDLabel.TextColor3 = Color3.fromRGB(230, 230, 230)
-PDLabel.TextXAlignment = Enum.TextXAlignment.Left
-PDLabel.Font = Enum.Font.GothamBold
-PDLabel.TextSize = 14
-
-local PDMinus = Instance.new("TextButton", PDContainer)
-PDMinus.Size = UDim2.new(0, 35, 0, 28)
-PDMinus.Position = UDim2.new(1, -85, 0, 1)
-PDMinus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-PDMinus.Text = "-"
-PDMinus.TextColor3 = Color3.new(1, 1, 1)
-PDMinus.TextSize = 20
-PDMinus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", PDMinus).CornerRadius = UDim.new(0, 6)
-
-local PDPlus = Instance.new("TextButton", PDContainer)
-PDPlus.Size = UDim2.new(0, 45, 0, 28)
-PDPlus.Position = UDim2.new(1, -45, 0, 1)
-PDPlus.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-PDPlus.Text = "+"
-PDPlus.TextColor3 = Color3.new(1, 1, 1)
-PDPlus.TextSize = 20
-PDPlus.Font = Enum.Font.GothamBold
-Instance.new("UICorner", PDPlus).CornerRadius = UDim.new(0, 6)
-
-registerButton(PDMinus, function()
+makeStepper(MainScroll, "pd", "预判距离尺度: " .. Config.PredictDistanceScale, function(lbl)
     Config.PredictDistanceScale = math.max(50, Config.PredictDistanceScale - 50)
-    PDLabel.Text = "预判距离尺度: " .. Config.PredictDistanceScale
-end)
-registerButton(PDPlus, function()
+    lbl.Text = "预判距离尺度: " .. Config.PredictDistanceScale
+end, function(lbl)
     Config.PredictDistanceScale = math.min(2000, Config.PredictDistanceScale + 50)
-    PDLabel.Text = "预判距离尺度: " .. Config.PredictDistanceScale
+    lbl.Text = "预判距离尺度: " .. Config.PredictDistanceScale
 end)
 
--- ================= 白名单输入 =================
+-- ============ 白名单输入 ============
 local NameInputContainer = Instance.new("Frame")
 NameInputContainer.Size = UDim2.new(1, 0, 0, 30)
 NameInputContainer.BackgroundTransparency = 1
@@ -1131,8 +1057,9 @@ TeamStatusLabel.LayoutOrder = getNewOrder()
 TeamStatusLabel.ZIndex = 3
 TeamStatusLabel.Parent = MainScroll
 
--- ================= 白名单 UI 刷新 =================
-local function RefreshWhitelistUI()
+-- ============ 白名单 UI 刷新（节流用） ============
+local RefreshWhitelistUI  -- 前向声明
+RefreshWhitelistUI = function()
     for _, child in ipairs(WhitelistContainer:GetChildren()) do
         if child:IsA("TextButton") or child:IsA("TextLabel") then child:Destroy() end
     end
@@ -1174,16 +1101,17 @@ local function RefreshWhitelistUI()
         Instance.new("UICorner", item).CornerRadius = UDim.new(0, 4)
         item.MouseButton1Click:Connect(function()
             Whitelist[inst] = nil
-            RefreshWhitelistUI()
+            requestWLRefresh()
         end)
     end
 end
+_G.__refreshWhitelistUI = RefreshWhitelistUI
 
 local function addWhitelist(inst)
     local ent = resolveEntity(inst)
     if not ent then return false end
     Whitelist[ent] = true
-    RefreshWhitelistUI()
+    requestWLRefresh()
     return true
 end
 
@@ -1191,7 +1119,7 @@ local function removeWhitelist(inst)
     local ent = resolveEntity(inst)
     if not ent or not Whitelist[ent] then return false end
     Whitelist[ent] = nil
-    RefreshWhitelistUI()
+    requestWLRefresh()
     return true
 end
 
@@ -1218,13 +1146,13 @@ registerButton(AddBtn, function()
     NameBox.Text = ""
 end)
 
--- ================= 准心指向 =================
+-- ============ 准心指向 ============
 local function getTargetOnCrosshairIgnoreWalls()
     local lookVector = Camera.CFrame.LookVector
     local camPos = Camera.CFrame.Position
     local center = Camera.ViewportSize / 2
     local bestInst, bestDot = nil, 0.92
-    local fallbackInst, fallbackDist = nil, Config.FOV
+    local fallbackInst, fallbackDistSq = nil, Config.FOV * Config.FOV
 
     local function checkModel(model)
         if not isEntityAlive(model) then return end
@@ -1241,9 +1169,11 @@ local function getTargetOnCrosshairIgnoreWalls()
         end
         local sp, onScreen = Camera:WorldToViewportPoint(part.Position)
         if onScreen then
-            local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-            if d < fallbackDist then
-                fallbackDist = d
+            local dx = sp.X - center.X
+            local dy = sp.Y - center.Y
+            local dSq = dx*dx + dy*dy
+            if dSq < fallbackDistSq then
+                fallbackDistSq = dSq
                 fallbackInst = p or model
             end
         end
@@ -1270,7 +1200,7 @@ end)
 
 task.spawn(function()
     while not isUnloaded do
-        task.wait(0.1)
+        task.wait(CONFIG.TARGET_UI_INTERVAL)
         if Config.ShowTargetUI then
             local inst = getTargetOnCrosshairIgnoreWalls()
             if inst then
@@ -1291,19 +1221,18 @@ task.spawn(function()
     end
 end)
 
--- ================= ESP 清理 =================
+-- ============ ESP 清理（注册表版） ============
 local function removeESP(model)
     if not model then return end
-    if activeHighlights[model] then
-        if activeHighlights[model].Parent then activeHighlights[model]:Destroy() end
+    local hl = activeHighlights[model]
+    if hl then
+        if hl.Parent then hl:Destroy() end
         activeHighlights[model] = nil
     end
-    local hl = model:FindFirstChild("BrutalESP")
-    if hl then hl:Destroy() end
-    for _, d in ipairs(model:GetDescendants()) do
-        if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then
-            d:Destroy()
-        end
+    local bb = espHealthBillboards[model]
+    if bb then
+        if bb.Parent then bb:Destroy() end
+        espHealthBillboards[model] = nil
     end
 end
 
@@ -1327,7 +1256,7 @@ local function UnloadAim()
     activeHighlights = {}
     cleanupESPHealth()
     cleanupAllHitboxes()
-    sweepInteract(false)
+    task.spawn(function() sweepInteract(false) end)
     setNightVision(false)
     if nvCC and nvCC.Parent then nvCC:Destroy() end
     nvCC = nil
@@ -1336,39 +1265,94 @@ local function UnloadAim()
     for k in pairs(Whitelist) do Whitelist[k] = nil end
     if ScreenGui and ScreenGui.Parent then ScreenGui:Destroy() end
     getgenv().UnloadAim = nil
+    _G.__refreshWhitelistUI = nil
     print("[AimAssist] 已卸载。")
 end
 registerButton(UnloadBtn, UnloadAim)
 getgenv().UnloadAim = UnloadAim
 
--- ================= NPC 扫描 + 碰撞箱（合并为 1 个循环，1s） =================
+-- ============ NPC 缓存（事件驱动 + 定期重建） ============
+local function isNPC(model)
+    if not model or not model.Parent then return false end
+    if Players:GetPlayerFromCharacter(model) then return false end
+    if not isEntityAlive(model) then return false end
+    local ancestor = model:FindFirstAncestorOfClass("Model")
+    while ancestor do
+        if ancestor:FindFirstChildOfClass("Humanoid") then return false end
+        ancestor = ancestor:FindFirstAncestorOfClass("Model")
+    end
+    return true
+end
+
+local function tryAddNPC(model)
+    if NPCSet[model] then return end
+    if isNPC(model) then
+        NPCSet[model] = true
+    end
+end
+
+local function rebuildNPCCache()
+    table.clear(NPCCache)
+    for m in pairs(NPCSet) do
+        if m.Parent and isEntityAlive(m) then
+            table.insert(NPCCache, m)
+        else
+            NPCSet[m] = nil
+        end
+    end
+end
+
+-- DescendantAdded 队列（批量消费）
+local pendingNPCModelCheck = setmetatable({}, {__mode = "k"})
+addConnection(workspace.DescendantAdded:Connect(function(inst)
+    if inst:IsA("Model") then
+        pendingNPCModelCheck[inst] = true
+    elseif inst:IsA("Humanoid") then
+        local model = inst.Parent
+        if model and model:IsA("Model") then
+            pendingNPCModelCheck[model] = true
+        end
+    end
+end))
+
+addConnection(workspace.DescendantRemoving:Connect(function(inst)
+    if inst:IsA("Model") and NPCSet[inst] then
+        NPCSet[inst] = nil
+    end
+end))
+
+-- 批量消费 + 定期 rebuild
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(CONFIG.NPC_EVENT_BATCH)
+        for model in pairs(pendingNPCModelCheck) do
+            pendingNPCModelCheck[model] = nil
+            if model.Parent then tryAddNPC(model) end
+        end
+    end
+end)
+
+task.spawn(function()
+    while not isUnloaded do
+        task.wait(CONFIG.NPC_REBUILD)
+        rebuildNPCCache()
+    end
+end)
+
+-- 初始 NPC 扫描（分片，避免阻塞）
+task.defer(function()
+    chunkedScan(workspace, function(inst)
+        if inst:IsA("Model") then
+            tryAddNPC(inst)
+        end
+    end)
+    rebuildNPCCache()
+end)
+
+-- ============ 碰撞箱（独立循环，频率低） ============
 task.spawn(function()
     while not isUnloaded do
         task.wait(1)
-
-        -- 1) NPC 缓存
-        local newCache = {}
-        for _, obj in ipairs(workspace:GetDescendants()) do
-            if obj:IsA("Model") and obj ~= LP.Character then
-                if isEntityAlive(obj) and not Players:GetPlayerFromCharacter(obj) then
-                    local ancestorModel = obj:FindFirstAncestorOfClass("Model")
-                    local nested = false
-                    while ancestorModel do
-                        if ancestorModel:FindFirstChildOfClass("Humanoid") then
-                            nested = true
-                            break
-                        end
-                        ancestorModel = ancestorModel:FindFirstAncestorOfClass("Model")
-                    end
-                    if not nested then
-                        table.insert(newCache, obj)
-                    end
-                end
-            end
-        end
-        NPCCache = newCache
-
-        -- 2) 碰撞箱（玩家 + NPC）
         if Config.Hitbox then
             local function handleModel(model)
                 if not model or not model.Parent then return end
@@ -1391,7 +1375,7 @@ task.spawn(function()
     end
 end)
 
--- ================= ESP =================
+-- ============ ESP ============
 local function applyESPHealth(model, isWhite)
     if not Config.ShowESPHealth then return end
     if not isEntityAlive(model) then return end
@@ -1399,8 +1383,8 @@ local function applyESPHealth(model, isWhite)
     local hum = model:FindFirstChildOfClass("Humanoid")
     if not (head and hum) then return end
 
-    local billboard = head:FindFirstChild("BrutalESPHealth")
-    if not billboard then
+    local billboard = espHealthBillboards[model]
+    if not billboard or not billboard.Parent then
         billboard = Instance.new("BillboardGui")
         billboard.Name = "BrutalESPHealth"
         billboard.Size = UDim2.new(0, 80, 0, 14)
@@ -1440,6 +1424,8 @@ local function applyESPHealth(model, isWhite)
         text.Font = Enum.Font.GothamBold
         text.TextSize = 11
         text.Parent = billboard
+
+        espHealthBillboards[model] = billboard
     end
 
     local bg = billboard:FindFirstChild("Bg")
@@ -1467,16 +1453,12 @@ local function applyESPHealth(model, isWhite)
 end
 
 local function applyESP(model, isWhite)
-    if not model or not model.Parent then
+    if not model or not model.Parent or not isEntityAlive(model) then
         removeESP(model)
         return
     end
-    if not isEntityAlive(model) then
-        removeESP(model)
-        return
-    end
-    local hl = model:FindFirstChild("BrutalESP")
-    if not hl then
+    local hl = activeHighlights[model]
+    if not hl or not hl.Parent then
         hl = Instance.new("Highlight")
         hl.Name = "BrutalESP"
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
@@ -1504,7 +1486,7 @@ end
 
 task.spawn(function()
     while not isUnloaded do
-        task.wait(0.2)
+        task.wait(CONFIG.ESP_INTERVAL)
         if Config.ESP then
             local seen = {}
             for _, p in ipairs(Players:GetPlayers()) do
@@ -1530,7 +1512,7 @@ task.spawn(function()
     end
 end)
 
--- ================= 预判计算 =================
+-- ============ 预判计算 ============
 local function computePrediction(part, hrp)
     local src = Camera.CFrame.Position
     local tgt = part.Position
@@ -1556,27 +1538,28 @@ local function computePrediction(part, hrp)
     end
 
     local predicted = tgt + vel * travelTime * mult
-
     if Config.PredictGravity then
         local g = Config.BulletGravity
         if not g or g == 0 then g = workspace.Gravity end
         predicted = predicted + Vector3.new(0, 0.5 * g * travelTime * travelTime, 0)
     end
-
     return predicted
 end
 
--- ================= 自瞄 =================
--- 复用 RaycastParams
+-- ============ 自瞄（平方距离 + filter 表复用） ============
+local aimRayFilter = {}
 local aimRayParams = RaycastParams.new()
 aimRayParams.FilterType = Enum.RaycastFilterType.Exclude
 aimRayParams.IgnoreWater = true
+aimRayParams.FilterDescendantsInstances = aimRayFilter
 
 local function getClosestToCrosshair()
     local center = Camera.ViewportSize / 2
-    local closestPart, predictedPos = nil, nil
-    local shortestDist = Config.FOV
+    local centerX, centerY = center.X, center.Y
+    local shortestDistSq = Config.FOV * Config.FOV
+    local aimDistSq = Config.AimDistance * Config.AimDistance
     local camPos = Camera.CFrame.Position
+    local closestPart, predictedPos = nil, nil
 
     local function checkTarget(model, isWhite)
         if isWhite or not model then return end
@@ -1587,27 +1570,33 @@ local function getClosestToCrosshair()
         local hrp = model:FindFirstChild("HumanoidRootPart")
         if not (hum and hum.Health > 0 and part) then return end
 
-        if (camPos - part.Position).Magnitude > Config.AimDistance then return end
+        local ppos = part.Position
+        local dx = camPos.X - ppos.X
+        local dy = camPos.Y - ppos.Y
+        local dz = camPos.Z - ppos.Z
+        if dx*dx + dy*dy + dz*dz > aimDistSq then return end
 
-        local screenPos, onScreen = Camera:WorldToViewportPoint(part.Position)
+        local screenPos, onScreen = Camera:WorldToViewportPoint(ppos)
         if not onScreen then return end
-        local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
-        if dist >= shortestDist then return end
+        local sdx = screenPos.X - centerX
+        local sdy = screenPos.Y - centerY
+        local distSq = sdx*sdx + sdy*sdy
+        if distSq >= shortestDistSq then return end
 
         if Config.WallCheck then
-            aimRayParams.FilterDescendantsInstances = {LP.Character, model}
-            if workspace:Raycast(camPos, part.Position - camPos, aimRayParams) then
+            aimRayFilter[1] = LP.Character
+            aimRayFilter[2] = model
+            if workspace:Raycast(camPos, ppos - camPos, aimRayParams) then
                 return
             end
         end
 
-        shortestDist = dist
+        shortestDistSq = distSq
         closestPart = part
-
         if Config.Prediction then
             predictedPos = computePrediction(part, hrp)
         else
-            predictedPos = part.Position
+            predictedPos = ppos
         end
     end
 
@@ -1632,7 +1621,7 @@ RunService:BindToRenderStep("AimAssistAim", Enum.RenderPriority.Camera.Value + 2
     end
 end)
 
--- ================= 启动 =================
+-- ============ 启动 ============
 task.defer(function()
     task.wait(2)
     local id = getTeamId(LP)
