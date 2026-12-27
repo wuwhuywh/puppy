@@ -30,7 +30,7 @@ local Config = {
     AimDistance = 300,
     Hitbox = true,
     HitboxPart = "Head",
-    HitboxSize = Vector3.new(7, 7, 7),
+    HitboxSize = Vector3.new(6, 6, 6),
 }
 
 -- ================= 队伍系统 Adapter =================
