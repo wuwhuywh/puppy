@@ -34,7 +34,7 @@ local Config = {
     AimDistance = 300,
     Hitbox = true,
     HitboxPart = "Head",
-    HitboxSize = Vector3.new(7, 7, 7),
+    HitboxSize = Vector3.new(6, 6, 6),
 }
 
 -- ================= 性能优化 Config =================
@@ -84,7 +84,8 @@ local PERF_LABELS = {
 
 -- ================= 连接 / 状态 =================
 local Connections = {}
-local isUnloaded, activeHighlights, ButtonRegistry, NPCCache = false, {}, {}, {}
+local isUnloaded, activeHighlights, ButtonRegistry, NPCCache, unloadStarted
+    = false, {}, {}, {}, false
 local function addConnection(c) table.insert(Connections, c) end
 local function safeSet(inst, prop, value) pcall(function() inst[prop] = value end) end
 local function weak() return setmetatable({}, {__mode = "k"}) end
@@ -279,10 +280,33 @@ local function setInteractPrompt(prompt, enable)
         end
     end
 end
+
+-- 分帧扫描 + token：旧扫描在开关翻转后立刻让路，避免覆盖新状态；每 200 实例让出一次主线程
+local sweepToken = 0
 local function sweepInteract(enable)
-    for _, d in ipairs(Workspace:GetDescendants()) do
-        if d:IsA("ProximityPrompt") then setInteractPrompt(d, enable) end
-    end
+    sweepToken += 1
+    local myToken = sweepToken
+    task.spawn(function()
+        local stack = { Workspace }
+        local count = 0
+        while #stack > 0 and sweepToken == myToken and not isUnloaded do
+            local node = table.remove(stack)
+            local ok, children = pcall(function() return node:GetChildren() end)
+            if ok then
+                for _, child in ipairs(children) do
+                    table.insert(stack, child)
+                    if child:IsA("ProximityPrompt") then
+                        setInteractPrompt(child, enable)
+                    end
+                    count += 1
+                    if count >= 200 then
+                        count = 0
+                        task.wait()
+                    end
+                end
+            end
+        end
+    end)
 end
 addConnection(Workspace.DescendantAdded:Connect(function(d)
     if Config.QuickInteract and d:IsA("ProximityPrompt") then
@@ -511,8 +535,12 @@ local function classify(inst)
         end
     elseif CHAR_DETAIL_TYPES[c] then
         if origAccParent[inst] == nil and inst.Parent ~= nil then
-            origAccParent[inst] = inst.Parent
-            table.insert(accList, inst)
+            -- [Fix #1] 本地玩家的 Accessory/Shirt/Pants 不记录，否则 reapply 会把 Parent 置 nil 扒掉自己衣服
+            local lpChar = LP.Character
+            if not (lpChar and inst:IsDescendantOf(lpChar)) then
+                origAccParent[inst] = inst.Parent
+                table.insert(accList, inst)
+            end
         end
     end
 end
@@ -563,10 +591,23 @@ local function updateCulling()
     end
 
     if PerfState.MASTER and PerfState.LIGHT then
+        -- [Fix #2] PointLight/SpotLight/SurfaceLight 常挂 Attachment/Model，inst.Parent 无 .Position
+        -- 原代码直接 inst.Parent.Position 抛错，会让整轮 updateCulling 在 LIGHT 阶段中断，
+        -- 导致后续 SHADOW/BILLBOARD/DECAL/CHAR_DETAIL 全部失效。按 Parent 类型取位，取不到就跳过。
         for _, inst in ipairs(lightList) do
             if inst.Parent then
-                local d = (inst.Parent.Position - camPos).Magnitude
-                safeSet(inst, "Enabled", d <= PERF.CULL_LIGHT_DIST and (origLight[inst] ~= false))
+                local p = inst.Parent
+                local pos
+                if p:IsA("BasePart") or p:IsA("Attachment") then
+                    pos = p.Position
+                elseif p:IsA("Model") then
+                    local prim = p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart")
+                    pos = prim and prim.Position
+                end
+                if pos then
+                    local d = (pos - camPos).Magnitude
+                    safeSet(inst, "Enabled", d <= PERF.CULL_LIGHT_DIST and (origLight[inst] ~= false))
+                end
             end
         end
     end
@@ -1261,6 +1302,11 @@ local function getEntityRootPos(model)
     return root and root.Position
 end
 local function isWithinESPRange(model)
+    -- [Fix #6] 死亡/切图瞬间 Camera 失效会让 Camera.CFrame.Position 抛错，中断当次 ESP 循环
+    if not Camera or not Camera.Parent then
+        Camera = Workspace.CurrentCamera
+        if not Camera then return false end
+    end
     local pos = getEntityRootPos(model)
     if not pos then return false end
     return (Camera.CFrame.Position - pos).Magnitude <= Config.ESPDistance
@@ -1629,6 +1675,9 @@ UnloadBtn.LayoutOrder = getNewOrder()
 Instance.new("UICorner", UnloadBtn).CornerRadius = UDim.new(0, 6)
 
 local function UnloadAim()
+    -- [Fix #4] 幂等守卫：连点卸载或外部重复调用 getgenv().UnloadAim() 会二次操作已销毁 ScreenGui
+    if unloadStarted then return end
+    unloadStarted = true
     isUnloaded = true
     running = false
     Config.Enabled = false
