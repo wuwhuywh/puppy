@@ -1,46 +1,43 @@
--- Blackout District / 停电：重生 Mobile FPS Optimizer v4 (Game-Specific)
--- 针对浓雾/后处理/PBR/局部光/瞬态VFX/第一人称视角模型优化
+-- Blackout District / 停电：重生 Mobile FPS Optimizer v4.1
+-- 修复：Character 为空导致 classify/isProtected 报错；清理 GUI 构建逻辑；消除属性写冲突
 
 local CONFIG = {
     SCAN_CHUNK = 180,
     QUEUE_BATCH = 120,
     CULL_BUDGET_SEC = 0.0025,
 
-    -- 剔除距离
-    CULL_VFX_DIST      = 55,
-    CULL_LIGHT_DIST    = 50,
-    CULL_SHADOW_DIST   = 80,
-    CULL_BILLBOARD_DIST= 75,
-    CULL_TEX_DIST      = 110,
-    CULL_ANIM_DIST     = 100,
-    CULL_CHAR_DETAIL   = 70,
-    CULL_MATERIAL_DIST = 85,
-    CULL_GEO_DIST      = 155,
+    CULL_VFX_DIST       = 55,
+    CULL_LIGHT_DIST     = 50,
+    CULL_SHADOW_DIST    = 80,
+    CULL_BILLBOARD_DIST = 75,
+    CULL_TEX_DIST       = 110,
+    CULL_ANIM_DIST      = 100,
+    CULL_CHAR_DETAIL    = 70,
+    CULL_MATERIAL_DIST  = 85,
+    CULL_GEO_DIST       = 155,
 
-    FOG_DIST           = 140,
-    TARGET_FPS         = 60,
-    COMPACT_INTERVAL   = 2.0,
-    CAM_MOVE_EPS2      = 4.0, -- 2 studs^2
-
-    -- 远景几何过滤：只处理中大型部件，避免子弹/碎屑入表
-    GEO_MIN_SIZE       = 4.0,
+    FOG_DIST            = 140,
+    TARGET_FPS          = 60,
+    COMPACT_INTERVAL    = 2.0,
+    CAM_MOVE_EPS2       = 4.0,
+    GEO_MIN_SIZE        = 4.0,
 }
 
 -- ============ 开关状态 ============
 local STATE = {
     MASTER        = true,
-    ENGINE_LOW    = true,  -- 移动端引擎画质/分辨率/FFlag 降载
+    ENGINE_LOW    = true,
     GLOBAL_SHADOW = true,
-    POST_FX       = true,  -- 后处理 + 大气雾 + 环境反射
+    POST_FX       = true,
     TERRAIN       = true,
     VFX           = true,
     LIGHT         = true,
     SHADOW        = true,
     BILLBOARD     = true,
     DECAL         = true,
-    SURFACE       = true,  -- PBR 材质 + SurfaceAppearance
+    SURFACE       = true,
     CHAR_DETAIL   = true,
-    FAR_HIDE      = true,  -- 远景几何 LocalTransparencyModifier 隐身
+    FAR_HIDE      = true,
 }
 
 local TOGGLE_LABELS = {
@@ -79,7 +76,6 @@ local LIGHT_TYPES = {
 local CHAR_DETAIL_TYPES = {
     Accessory = true, Shirt = true, Pants = true,
 }
--- 移动端高开销材质（PBR/透明着色器），远处降级
 local EXPENSIVE_MATERIALS = {
     [Enum.Material.Glass] = true,
     [Enum.Material.ForceField] = true,
@@ -113,23 +109,22 @@ local EXPENSIVE_MATERIALS = {
 }
 
 -- ============ 原始状态缓存 ============
-local origVFX        = {}
-local origLight      = {}
-local origLightShadow= {}
-local origShadow     = {}
-local origBillboard  = {}
-local origAnimate    = {}
-local origDisplayDist= {}
-local origDecalTex   = {}
-local origDecalT     = {}
-local origSurfaceParent = {}
-local origAccLTM     = {}
-local origAccShadow  = {}
-local origShirtTex   = {}
-local origPantsTex   = {}
-local origMaterial   = {}
-local origLTM        = {}
-local origLighting   = {
+local origVFX            = {}
+local origLight          = {}
+local origLightShadow    = {}
+local origShadow         = {}
+local origBillboard      = {}
+local origAnimate        = {}
+local origDisplayDist    = {}
+local origDecalTex       = {}
+local origDecalT         = {}
+local origSurfaceParent  = {}
+local origAccLTM         = {}
+local origShirtTex       = {}
+local origPantsTex       = {}
+local origMaterial       = {}
+local origLTM            = {}
+local origLighting       = {
     GlobalShadows = nil,
     ShadowSoftness = nil,
     EnvironmentDiffuseScale = nil,
@@ -163,9 +158,7 @@ local accList       = {}
 local shirtList     = {}
 local pantsList     = {}
 
--- 防止重复注册（弱键，实例销毁自动释放）
 local registered = setmetatable({}, {__mode = "k"})
-
 local pendingQueue = {}
 local queueHead    = 1
 local connections  = {}
@@ -177,6 +170,7 @@ local propCache    = setmetatable({}, {__mode = "k"})
 local propVerified = setmetatable({}, {__mode = "k"})
 
 local function safeSet(inst, prop, value)
+    if not inst then return end
     local c = propCache[inst]
     if not c then c = {}; propCache[inst] = c end
     if c[prop] == value then return end
@@ -193,13 +187,10 @@ local function safeSet(inst, prop, value)
 end
 
 local function primeCache(inst, prop, value)
+    if not inst then return end
     local c = propCache[inst]
     if not c then c = {}; propCache[inst] = c end
     c[prop] = value
-end
-
-local function clearPropCache()
-    for inst in pairs(propCache) do propCache[inst] = nil end
 end
 
 local function clearCategoryCache(list)
@@ -212,37 +203,50 @@ end
 -- ============ 保护第一人称视角模型 / 本地角色 / 相机 ============
 local function isProtected(inst)
     if not inst then return true end
-    local char = LocalPlayer.Character
     if inst == Camera then return true end
-    if char and (inst == char or inst:IsDescendantOf(char)) then return true end
+
+    local char = LocalPlayer.Character
+    if char then
+        local ok, isDesc = pcall(function()
+            return inst == char or inst:IsDescendantOf(char)
+        end)
+        if ok and isDesc then return true end
+    end
 
     local node = inst
-    for _ = 1, 5 do
+    for _ = 1, 6 do
         if not node then break end
         if node == Camera then return true end
-        local n = node.Name:lower()
-        if n:find("viewmodel", 1, true) or n:find("view_model", 1, true)
-           or n == "viewmodel" or n == "fpsarms" or n == "arms" then
-            return true
+        local ok, name = pcall(function() return node.Name end)
+        if ok and type(name) == "string" then
+            local n = name:lower()
+            if n:find("viewmodel", 1, true) or n:find("view_model", 1, true)
+               or n == "viewmodel" or n == "fpsarms" or n == "arms" then
+                return true
+            end
         end
-        node = node.Parent
+        local okP, parent = pcall(function() return node.Parent end)
+        node = okP and parent or nil
     end
     return false
 end
 
--- ============ 瞬态对象过滤（子弹/弹壳/碎片等） ============
+-- ============ 瞬态对象过滤 ============
 local function isTransientPart(part)
     local ok, size = pcall(function() return part.Size end)
     if ok and size then
         local mx = math.max(size.X, size.Y, size.Z)
         if mx < 1.2 then return true end
     end
-    local n = part.Name:lower()
-    if n:find("bullet", 1, true) or n:find("tracer", 1, true)
-       or n:find("shell", 1, true) or n:find("casing", 1, true)
-       or n:find("impact", 1, true) or n:find("debris", 1, true)
-       or n:find("muzzle", 1, true) or n:find("flash", 1, true) then
-        return true
+    local okN, rawName = pcall(function() return part.Name end)
+    if okN and type(rawName) == "string" then
+        local n = rawName:lower()
+        if n:find("bullet", 1, true) or n:find("tracer", 1, true)
+           or n:find("shell", 1, true) or n:find("casing", 1, true)
+           or n:find("impact", 1, true) or n:find("debris", 1, true)
+           or n:find("muzzle", 1, true) or n:find("flash", 1, true) then
+            return true
+        end
     end
     return false
 end
@@ -376,7 +380,6 @@ end
 
 local function applyPostFx(enabled)
     snapshotLighting()
-    -- PostEffect
     for fx, orig in pairs(origLighting.PostFx) do
         if fx.Parent then
             safeSet(fx, "Enabled", enabled and false or orig)
@@ -390,7 +393,6 @@ local function applyPostFx(enabled)
             end
         end
     end
-    -- 雾 + 大气
     if enabled then
         local fs = math.min(origLighting.FogStart or 0, 30)
         local fe = math.min(origLighting.FogEnd or 1000, CONFIG.FOG_DIST)
@@ -432,129 +434,152 @@ local function applyTerrain(enabled)
 end
 
 -- ============ 分类 ============
-local function addUnique(list, inst)
-    table.insert(list, inst)
-end
-
 local function classify(inst)
-    if not inst or registered[inst] then return end
-    if not inst.Parent then return end
+    if not inst then return end
+    if registered[inst] then return end
+
+    local okP, parent = pcall(function() return inst.Parent end)
+    if not okP or not parent then return end
+
+    local okC, c = pcall(function() return inst.ClassName end)
+    if not okC or not c then return end
+
     if isProtected(inst) then return end
 
     registered[inst] = true
-    local c = inst.ClassName
 
     if VFX_TYPES[c] then
         if origVFX[inst] == nil then
-            origVFX[inst] = inst.Enabled
-            primeCache(inst, "Enabled", inst.Enabled)
-            addUnique(vfxList, inst)
+            local ok, v = pcall(function() return inst.Enabled end)
+            if not ok then return end
+            origVFX[inst] = v
+            primeCache(inst, "Enabled", v)
+            table.insert(vfxList, inst)
         end
     elseif LIGHT_TYPES[c] then
         if origLight[inst] == nil then
-            origLight[inst] = inst.Enabled
-            origLightShadow[inst] = inst.Shadows
-            primeCache(inst, "Enabled", inst.Enabled)
-            primeCache(inst, "Shadows", inst.Shadows)
-            addUnique(lightList, inst)
+            local ok1, en = pcall(function() return inst.Enabled end)
+            local ok2, sh = pcall(function() return inst.Shadows end)
+            if not ok1 then return end
+            origLight[inst] = en
+            origLightShadow[inst] = ok2 and sh or false
+            primeCache(inst, "Enabled", en)
+            primeCache(inst, "Shadows", origLightShadow[inst])
+            table.insert(lightList, inst)
         end
     elseif c == "BillboardGui" then
         if origBillboard[inst] == nil then
-            origBillboard[inst] = inst.Enabled
-            primeCache(inst, "Enabled", inst.Enabled)
-            addUnique(billboardList, inst)
+            local ok, v = pcall(function() return inst.Enabled end)
+            if not ok then return end
+            origBillboard[inst] = v
+            primeCache(inst, "Enabled", v)
+            table.insert(billboardList, inst)
         end
     elseif c == "Decal" or c == "Texture" then
         if origDecalTex[inst] == nil then
-            origDecalTex[inst] = inst.Texture
-            origDecalT[inst]   = inst.Transparency
-            primeCache(inst, "Texture", inst.Texture)
-            primeCache(inst, "Transparency", inst.Transparency)
-            addUnique(decalList, inst)
+            local ok1, tex = pcall(function() return inst.Texture end)
+            local ok2, tr  = pcall(function() return inst.Transparency end)
+            if not ok1 then return end
+            origDecalTex[inst] = tex
+            origDecalT[inst]   = ok2 and tr or 0
+            primeCache(inst, "Texture", tex)
+            primeCache(inst, "Transparency", origDecalT[inst])
+            table.insert(decalList, inst)
         end
     elseif c == "SurfaceAppearance" then
-        if origSurfaceParent[inst] == nil and inst.Parent ~= nil then
-            origSurfaceParent[inst] = inst.Parent
-            addUnique(surfaceList, inst)
+        if origSurfaceParent[inst] == nil and parent ~= nil then
+            origSurfaceParent[inst] = parent
+            table.insert(surfaceList, inst)
         end
     elseif c == "BasePart" then
         if isTransientPart(inst) then return end
-        if inst.CastShadow and origShadow[inst] == nil then
+        local okCS, cs = pcall(function() return inst.CastShadow end)
+        if okCS and cs and origShadow[inst] == nil then
             origShadow[inst] = true
             primeCache(inst, "CastShadow", true)
-            addUnique(shadowList, inst)
+            table.insert(shadowList, inst)
         end
-        -- PBR/高开销材质注册
-        if EXPENSIVE_MATERIALS[inst.Material] and origMaterial[inst] == nil then
-            origMaterial[inst] = inst.Material
-            primeCache(inst, "Material", inst.Material)
-            addUnique(materialList, inst)
+        local okMat, mat = pcall(function() return inst.Material end)
+        if okMat and EXPENSIVE_MATERIALS[mat] and origMaterial[inst] == nil then
+            origMaterial[inst] = mat
+            primeCache(inst, "Material", mat)
+            table.insert(materialList, inst)
         end
-        -- 远景几何注册（只收中大型，避免子弹/碎屑膨胀）
         if origLTM[inst] == nil then
-            local ok, size = pcall(function() return inst.Size end)
-            if ok and size then
+            local okSz, size = pcall(function() return inst.Size end)
+            if okSz and size then
                 local mx = math.max(size.X, size.Y, size.Z)
-                if mx >= CONFIG.GEO_MIN_SIZE or inst:IsA("MeshPart") or inst:IsA("UnionOperation") then
-                    origLTM[inst] = inst.LocalTransparencyModifier
-                    primeCache(inst, "LocalTransparencyModifier", inst.LocalTransparencyModifier)
-                    addUnique(geoList, inst)
+                if mx >= CONFIG.GEO_MIN_SIZE or c == "MeshPart" or c == "UnionOperation" then
+                    local okL, ltm = pcall(function() return inst.LocalTransparencyModifier end)
+                    if okL then
+                        origLTM[inst] = ltm
+                        primeCache(inst, "LocalTransparencyModifier", ltm)
+                        table.insert(geoList, inst)
+                    end
                 end
             end
         end
     elseif c == "LocalScript" and inst.Name == "Animate" then
-        local hum = inst.Parent
-        if hum and hum:IsA("Humanoid") then
+        local hum = parent
+        local okHum, isHum = pcall(function() return hum:IsA("Humanoid") end)
+        if okHum and isHum then
             local model = hum.Parent
-            if model and model:IsA("Model") and model ~= LocalPlayer.Character then
+            local okMod, isMod = pcall(function() return model and model:IsA("Model") end)
+            if okMod and isMod and model ~= LocalPlayer.Character then
                 if origAnimate[inst] == nil then
-                    origAnimate[inst] = inst.Disabled
-                    origDisplayDist[hum] = hum.DisplayDistanceType
-                    primeCache(inst, "Disabled", inst.Disabled)
-                    addUnique(charList, model)
+                    local okD, dis = pcall(function() return inst.Disabled end)
+                    if not okD then return end
+                    origAnimate[inst] = dis
+                    local okDD, dd = pcall(function() return hum.DisplayDistanceType end)
+                    if okDD then origDisplayDist[hum] = dd end
+                    primeCache(inst, "Disabled", dis)
+                    table.insert(charList, model)
                 end
             end
         end
     elseif c == "Accessory" then
-        if origAccParent[inst] == nil and inst.Parent ~= nil then
-            origAccParent[inst] = inst.Parent
-            local handle = inst:FindFirstChildWhichIsA("BasePart", true)
-            if handle then
-                origAccLTM[inst] = handle.LocalTransparencyModifier
-                origAccShadow[inst] = handle.CastShadow
-            end
-            addUnique(accList, inst)
+        if origAccLTM[inst] == nil and parent ~= nil then
+            local okH, handle = pcall(function() return inst:FindFirstChildWhichIsA("BasePart", true) end)
+            origAccLTM[inst] = (okH and handle) and handle.LocalTransparencyModifier or 0
+            table.insert(accList, inst)
         end
     elseif c == "Shirt" then
         if origShirtTex[inst] == nil then
-            origShirtTex[inst] = inst.ShirtTemplate
-            primeCache(inst, "ShirtTemplate", inst.ShirtTemplate)
-            addUnique(shirtList, inst)
+            local ok, tex = pcall(function() return inst.ShirtTemplate end)
+            if not ok then return end
+            origShirtTex[inst] = tex
+            primeCache(inst, "ShirtTemplate", tex)
+            table.insert(shirtList, inst)
         end
     elseif c == "Pants" then
         if origPantsTex[inst] == nil then
-            origPantsTex[inst] = inst.PantsTemplate
-            primeCache(inst, "PantsTemplate", inst.PantsTemplate)
-            addUnique(pantsList, inst)
+            local ok, tex = pcall(function() return inst.PantsTemplate end)
+            if not ok then return end
+            origPantsTex[inst] = tex
+            primeCache(inst, "PantsTemplate", tex)
+            table.insert(pantsList, inst)
         end
     end
 end
 
 -- ============ 分片扫描 ============
 local function chunkedScan(root)
+    if not root then return end
     local stack = { root }
     local count = 0
     while #stack > 0 and running do
         local node = table.remove(stack)
-        local ok, children = pcall(function() return node:GetChildren() end)
-        if ok then
-            for _, child in ipairs(children) do
-                table.insert(stack, child)
-                classify(child)
-                count += 1
-                if count >= CONFIG.SCAN_CHUNK then
-                    count = 0
-                    task.wait()
+        if node then
+            local ok, children = pcall(function() return node:GetChildren() end)
+            if ok and children then
+                for _, child in ipairs(children) do
+                    table.insert(stack, child)
+                    pcall(classify, child)
+                    count += 1
+                    if count >= CONFIG.SCAN_CHUNK then
+                        count = 0
+                        task.wait()
+                    end
                 end
             end
         end
@@ -587,10 +612,9 @@ local function cullLight(inst, cx, cy, cz)
     local lim = CONFIG.CULL_LIGHT_DIST
     local near = (dx*dx + dy*dy + dz*dz) <= lim*lim
     safeSet(inst, "Enabled", near and (origLight[inst] ~= false))
-    -- 局部光阴影在移动端很贵，附近也强制关
-    if STATE.LIGHT and inst.Shadows then
+    if STATE.LIGHT then
         safeSet(inst, "Shadows", false)
-    elseif not STATE.LIGHT then
+    else
         safeSet(inst, "Shadows", origLightShadow[inst])
     end
 end
@@ -634,9 +658,7 @@ end
 
 local function cullSurface(sa, cx, cy, cz)
     local parent = sa.Parent
-    local anchor = parent
-    if not anchor then
-        -- 恢复
+    if not parent then
         local orig = origSurfaceParent[sa]
         if orig and sa.Parent == nil then
             pcall(function() sa.Parent = orig end)
@@ -644,17 +666,17 @@ local function cullSurface(sa, cx, cy, cz)
         return
     end
     local pos
-    if anchor:IsA("BasePart") then
-        pos = anchor.Position
-    elseif anchor:IsA("Model") and anchor.PrimaryPart then
-        pos = anchor.PrimaryPart.Position
+    if parent:IsA("BasePart") then
+        pos = parent.Position
+    elseif parent:IsA("Model") and parent.PrimaryPart then
+        pos = parent.PrimaryPart.Position
     end
     if not pos then return end
     local dx, dy, dz = pos.X - cx, pos.Y - cy, pos.Z - cz
     local lim = CONFIG.CULL_TEX_DIST
     if (dx*dx + dy*dy + dz*dz) > lim*lim then
         if sa.Parent ~= nil then
-            origSurfaceParent[sa] = anchor
+            origSurfaceParent[sa] = parent
             pcall(function() sa.Parent = nil end)
         end
     else
@@ -686,13 +708,9 @@ local function cullGeo(part, cx, cy, cz)
     if (dx*dx + dy*dy + dz*dz) > lim*lim then
         if orig == 0 then
             safeSet(part, "LocalTransparencyModifier", 1)
-            safeSet(part, "CastShadow", false)
         end
     else
         safeSet(part, "LocalTransparencyModifier", orig)
-        if origShadow[part] == false then
-            -- 保持原阴影由 cullShadow 管，不冲突
-        end
     end
 end
 
@@ -729,7 +747,12 @@ end
 local function cullAccessory(acc, cx, cy, cz)
     local parent = acc.Parent
     if not parent then return end
-    local anchor = parent:IsA("Model") and (parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChild("Head")) or parent
+    local anchor
+    if parent:IsA("Model") then
+        anchor = parent:FindFirstChild("HumanoidRootPart") or parent:FindFirstChild("Head")
+    elseif parent:IsA("BasePart") then
+        anchor = parent
+    end
     if not anchor or not anchor:IsA("BasePart") then return end
     local p = anchor.Position
     local dx, dy, dz = p.X - cx, p.Y - cy, p.Z - cz
@@ -740,10 +763,8 @@ local function cullAccessory(acc, cx, cy, cz)
         local orig = origAccLTM[acc] or 0
         if far then
             safeSet(handle, "LocalTransparencyModifier", 1)
-            safeSet(handle, "CastShadow", false)
         else
             safeSet(handle, "LocalTransparencyModifier", orig)
-            safeSet(handle, "CastShadow", origAccShadow[acc] ~= false)
         end
     end
 end
@@ -801,7 +822,6 @@ for _, t in ipairs(cullTasks) do cullCursors[t[2]] = 1 end
 local lastCamPos = nil
 local lastCullCheck = 0
 
--- 列表压缩：删除已销毁实例，防止 FPS 瞬态对象越积越大
 local function compactList(list)
     local n = #list
     if n == 0 then return end
@@ -840,7 +860,6 @@ local function stepCull()
     local camPos = Camera.CFrame.Position
     local now = os.clock()
 
-    -- 相机静止检测：省掉无意义遍历
     if lastCamPos then
         local dx, dy, dz = camPos.X - lastCamPos.X, camPos.Y - lastCamPos.Y, camPos.Z - lastCamPos.Z
         if (dx*dx + dy*dy + dz*dz) < CONFIG.CAM_MOVE_EPS2 and (now - lastCullCheck) < 0.25 then
@@ -863,7 +882,7 @@ local function stepCull()
                 while i <= n do
                     local inst = list[i]
                     if inst and inst.Parent then
-                        handler(inst, cx, cy, cz)
+                        pcall(handler, inst, cx, cy, cz)
                     end
                     i += 1
                     checks += 1
@@ -966,11 +985,10 @@ local function restoreCategory(key)
         for hum, d in pairs(origDisplayDist) do
             if hum.Parent then safeSet(hum, "DisplayDistanceType", d) end
         end
-        for acc in pairs(origAccParent) do
+        for acc in pairs(origAccLTM) do
             local handle = acc and acc:FindFirstChildWhichIsA("BasePart", true)
             if handle then
                 safeSet(handle, "LocalTransparencyModifier", origAccLTM[acc] or 0)
-                safeSet(handle, "CastShadow", origAccShadow[acc] ~= false)
             end
         end
         for shirt, tex in pairs(origShirtTex) do
@@ -987,9 +1005,6 @@ local function restoreCategory(key)
         for part, orig in pairs(origLTM) do
             if part.Parent then
                 safeSet(part, "LocalTransparencyModifier", orig)
-                if origShadow[part] then
-                    safeSet(part, "CastShadow", origShadow[part])
-                end
             end
         end
         clearCategoryCache(geoList)
@@ -997,7 +1012,6 @@ local function restoreCategory(key)
 end
 
 local function reapplyCategory(key)
-    -- 清缓存后由 stepCull 重新写入
     if key == "VFX" then clearCategoryCache(vfxList)
     elseif key == "LIGHT" then clearCategoryCache(lightList)
     elseif key == "SHADOW" then clearCategoryCache(shadowList)
@@ -1073,8 +1087,6 @@ local function buildGui()
     gui.DisplayOrder = 999999
     gui.Parent = parentGui
 
-    local viewport = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(800, 450)
-
     -- 悬浮球
     local btn = Instance.new("TextButton")
     btn.Name = "FloatBtn"
@@ -1096,12 +1108,12 @@ local function buildGui()
     btnStroke.Thickness = 2
     btnStroke.Parent = btn
 
-    -- 面板（2 列布局，移动端横屏高度更小）
+    -- 面板
     local panel = Instance.new("Frame")
     panel.Name = "Panel"
-    panel.Size = UDim2.new(0, 228, 0, 0)
+    panel.Size = UDim2.new(0, 236, 0, 0)
     panel.AutomaticSize = Enum.AutomaticSize.Y
-    panel.Position = UDim2.new(1, -288, 0, 90)
+    panel.Position = UDim2.new(1, -296, 0, 90)
     panel.BackgroundColor3 = Color3.fromRGB(30, 33, 46)
     panel.BackgroundTransparency = 0.04
     panel.BorderSizePixel = 0
@@ -1125,7 +1137,7 @@ local function buildGui()
     rootLayout.SortOrder = Enum.SortOrder.LayoutOrder
     rootLayout.Padding = UDim.new(0, 5)
 
-    -- 标题行
+    -- 标题 + FPS
     local titleRow = Instance.new("Frame")
     titleRow.Size = UDim2.new(1, 0, 0, 26)
     titleRow.BackgroundTransparency = 1
@@ -1133,7 +1145,7 @@ local function buildGui()
     titleRow.Parent = panel
 
     local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -56, 1, 0)
+    title.Size = UDim2.new(1, -60, 1, 0)
     title.BackgroundTransparency = 1
     title.Text = "停电：重生 优化"
     title.TextColor3 = Color3.fromRGB(255, 220, 80)
@@ -1143,8 +1155,8 @@ local function buildGui()
     title.Parent = titleRow
 
     local fpsLabel = Instance.new("TextLabel")
-    fpsLabel.Size = UDim2.new(0, 52, 1, 0)
-    fpsLabel.Position = UDim2.new(1, -52, 0, 0)
+    fpsLabel.Size = UDim2.new(0, 56, 1, 0)
+    fpsLabel.Position = UDim2.new(1, -56, 0, 0)
     fpsLabel.BackgroundTransparency = 1
     fpsLabel.Text = "FPS --"
     fpsLabel.TextColor3 = Color3.fromRGB(120, 235, 180)
@@ -1153,23 +1165,8 @@ local function buildGui()
     fpsLabel.TextXAlignment = Enum.TextXAlignment.Right
     fpsLabel.Parent = titleRow
 
-    -- 2 列容器
-    local grid = Instance.new("Frame")
-    grid.Size = UDim2.new(1, 0, 0, 0)
-    grid.AutomaticSize = Enum.AutomaticSize.Y
-    grid.BackgroundTransparency = 1
-    grid.LayoutOrder = 1
-    grid.Parent = panel
-
-    local gridLayout = Instance.new("UIGridLayout", grid)
-    gridLayout.CellSize = UDim2.new(0.5, -3, 0, 30)
-    gridLayout.CellPadding = UDim2.new(0, 6, 0, 5)
-    gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    gridLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-
-    local rowWidgets = {}
-
-    local function makeToggleCell(order, key, label)
+    -- 通用开关单元格
+    local function buildCell(order, key, label, parentObj)
         local cell = Instance.new("TextButton")
         cell.Size = UDim2.new(1, 0, 1, 0)
         cell.BackgroundColor3 = Color3.fromRGB(52, 56, 74)
@@ -1177,14 +1174,14 @@ local function buildGui()
         cell.AutoButtonColor = true
         cell.Text = ""
         cell.LayoutOrder = order
-        cell.Parent = grid
+        cell.Parent = parentObj
         Instance.new("UICorner", cell).CornerRadius = UDim.new(0, 6)
 
-        local cellStroke = Instance.new("UIStroke")
-        cellStroke.Color = Color3.fromRGB(95, 102, 130)
-        cellStroke.Thickness = 1
-        cellStroke.Transparency = 0.35
-        cellStroke.Parent = cell
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(95, 102, 130)
+        stroke.Thickness = 1
+        stroke.Transparency = 0.35
+        stroke.Parent = cell
 
         local lbl = Instance.new("TextLabel")
         lbl.Size = UDim2.new(1, -34, 1, 0)
@@ -1220,22 +1217,20 @@ local function buildGui()
             knob.Position = newVal and UDim2.new(1, -12, 0.5, -5) or UDim2.new(0, 2, 0.5, -5)
         end)
 
-        rowWidgets[key] = { ind = ind, knob = knob }
         return cell
     end
 
-    -- 总开关单独占满第一格
-    local masterCell = makeToggleCell(1, "MASTER", "总开关")
-    gridLayout.CellSize = UDim2.new(1, 0, 0, 30)
-    masterCell.Size = UDim2.new(1, 0, 0, 30)
-    -- 其余开关 2 列：用一个容器包
-    gridLayout.CellSize = UDim2.new(0.5, -3, 0, 30)
-    masterCell.LayoutOrder = 0
-    -- 重新放：把 master 移出 grid 放标题下面？简单起见，保留 grid 全 2 列，master 占 2 格
-    -- 用 size 覆盖 + LayoutOrder 即可，UIGridLayout 会按单列布局
+    -- 总开关
+    local masterWrap = Instance.new("Frame")
+    masterWrap.Size = UDim2.new(1, 0, 0, 30)
+    masterWrap.BackgroundTransparency = 1
+    masterWrap.LayoutOrder = 1
+    masterWrap.Parent = panel
+    buildCell(1, "MASTER", "总开关", masterWrap)
+
+    -- 子开关 2 列
     local subGrid = Instance.new("Frame")
-    subGrid.Size = UDim2.new(1, 0, 0, 0)
-    subGrid.AutomaticSize = Enum.AutomaticSize.Y
+    subGrid.Size = UDim2.new(1, 0, 0, 205)
     subGrid.BackgroundTransparency = 1
     subGrid.LayoutOrder = 2
     subGrid.Parent = panel
@@ -1246,101 +1241,30 @@ local function buildGui()
     subLayout.SortOrder = Enum.SortOrder.LayoutOrder
     subLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 
-    -- 简化：清空原 grid 内容，重建
-    grid:Destroy()
-
-    local function buildCell(order, key, label, parentGrid)
-        local cell = Instance.new("TextButton")
-        cell.Size = UDim2.new(1, 0, 1, 0)
-        cell.BackgroundColor3 = Color3.fromRGB(52, 56, 74)
-        cell.BorderSizePixel = 0
-        cell.AutoButtonColor = true
-        cell.Text = ""
-        cell.LayoutOrder = order
-        cell.Parent = parentGrid
-        Instance.new("UICorner", cell).CornerRadius = UDim.new(0, 6)
-
-        local cellStroke = Instance.new("UIStroke")
-        cellStroke.Color = Color3.fromRGB(95, 102, 130)
-        cellStroke.Thickness = 1
-        cellStroke.Transparency = 0.35
-        cellStroke.Parent = cell
-
-        local lbl = Instance.new("TextLabel")
-        lbl.Size = UDim2.new(1, -34, 1, 0)
-        lbl.Position = UDim2.new(0, 6, 0, 0)
-        lbl.BackgroundTransparency = 1
-        lbl.Text = label
-        lbl.TextColor3 = Color3.fromRGB(245, 247, 255)
-        lbl.TextSize = 12
-        lbl.Font = Enum.Font.GothamBold
-        lbl.TextXAlignment = Enum.TextXAlignment.Left
-        lbl.Parent = cell
-
-        local ind = Instance.new("Frame")
-        ind.Size = UDim2.new(0, 26, 0, 14)
-        ind.Position = UDim2.new(1, -30, 0.5, -7)
-        ind.BackgroundColor3 = STATE[key] and Color3.fromRGB(90, 220, 130) or Color3.fromRGB(190, 78, 78)
-        ind.BorderSizePixel = 0
-        ind.Parent = cell
-        Instance.new("UICorner", ind).CornerRadius = UDim.new(1, 0)
-
-        local knob = Instance.new("Frame")
-        knob.Size = UDim2.new(0, 10, 0, 10)
-        knob.Position = STATE[key] and UDim2.new(1, -12, 0.5, -5) or UDim2.new(0, 2, 0.5, -5)
-        knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-        knob.BorderSizePixel = 0
-        knob.Parent = ind
-        Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
-
-        cell.Activated:Connect(function()
-            local newVal = not STATE[key]
-            setToggle(key, newVal)
-            ind.BackgroundColor3 = newVal and Color3.fromRGB(90, 220, 130) or Color3.fromRGB(190, 78, 78)
-            knob.Position = newVal and UDim2.new(1, -12, 0.5, -5) or UDim2.new(0, 2, 0.5, -5)
-        end)
-
-        rowWidgets[key] = { ind = ind, knob = knob }
-        return cell
-    end
-
-    -- 主开关
-    local masterWrap = Instance.new("Frame")
-    masterWrap.Size = UDim2.new(1, 0, 0, 30)
-    masterWrap.BackgroundTransparency = 1
-    masterWrap.LayoutOrder = 1
-    masterWrap.Parent = panel
-    local masterBtn = buildCell(1, "MASTER", "总开关", masterWrap)
-    masterBtn.Size = UDim2.new(1, 0, 1, 0)
-
-    -- 子开关 2 列
     for i, t in ipairs(TOGGLE_LABELS) do
         buildCell(i, t.key, t.label, subGrid)
     end
 
     -- 拖动 + 点击
     local dragging, dragInput, dragStart, startPos = false, nil, nil, nil
-    local PANEL_W = 228
+    local PANEL_W = 236
     local PANEL_GAP = 12
 
     local function clampPos(pos)
-        local w = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.X or viewport.X
-        local h = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.Y or viewport.Y
-        local bx = pos.X.Offset
-        local by = pos.Y.Offset
-        bx = math.clamp(bx, 0, math.max(0, w - 52))
-        by = math.clamp(by, 0, math.max(0, h - 52))
+        local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(800, 450)
+        local bx = math.clamp(pos.X.Offset, 0, math.max(0, vp.X - 52))
+        local by = math.clamp(pos.Y.Offset, 0, math.max(0, vp.Y - 52))
         return UDim2.new(0, bx, 0, by)
     end
 
     local function repositionPanel()
         if panel.Visible then
-            local vw = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.X or viewport.X
+            local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(800, 450)
             local bx = btn.Position.X.Offset
             local by = btn.Position.Y.Offset
             local px = bx - PANEL_W - PANEL_GAP
-            if px < 8 then px = math.clamp(bx + 58, 8, math.max(8, vw - PANEL_W - 8)) end
-            local py = math.clamp(by, 8, math.max(8, (Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize.Y or viewport.Y) - 260))
+            if px < 8 then px = math.clamp(bx + 58, 8, math.max(8, vp.X - PANEL_W - 8)) end
+            local py = math.clamp(by, 8, math.max(8, vp.Y - 280))
             panel.Position = UDim2.new(0, px, 0, py)
         end
     end
@@ -1411,7 +1335,7 @@ local function init()
     chunkedScan(Workspace)
     chunkedScan(Lighting)
 
-    -- 首次同步建立剔除状态
+    Camera = Workspace.CurrentCamera
     if Camera then
         local p = Camera.CFrame.Position
         local cx, cy, cz = p.X, p.Y, p.Z
