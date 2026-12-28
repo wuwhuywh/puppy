@@ -32,7 +32,7 @@ local Config = {
     NightVision = false,
     ESPDistance = 300,
     AimDistance = 300,
-    Hitbox = true,
+    Hitbox = false,
     HitboxPart = "Head",
     HitboxSize = Vector3.new(6, 6, 6),
 }
@@ -328,16 +328,24 @@ local function applyHitbox(part)
     part.Transparency = 0.6
     part.CanCollide = false
 end
+-- [Fix] cleanupHitbox 加 part.Parent 检查 + pcall，避免已销毁 part 抛错
 local function cleanupHitbox(part)
     local d = hitboxCache[part]
     if not d then return end
-    part.Size = d.Size
-    part.Transparency = d.Transparency
-    part.CanCollide = d.CanCollide
+    if part.Parent then
+        pcall(function()
+            part.Size = d.Size
+            part.Transparency = d.Transparency
+            part.CanCollide = d.CanCollide
+        end)
+    end
     hitboxCache[part] = nil
 end
+-- [Fix] 先收集再遍历，避免遍历中删键
 local function cleanupAllHitboxes()
-    for part in pairs(hitboxCache) do cleanupHitbox(part) end
+    local parts = {}
+    for part in pairs(hitboxCache) do table.insert(parts, part) end
+    for _, part in ipairs(parts) do cleanupHitbox(part) end
 end
 local function shouldSkipHitbox(model)
     if Players:GetPlayerFromCharacter(model) == LP then return true end
@@ -1246,11 +1254,18 @@ HBPlus.TextSize = 20
 HBPlus.Font = Enum.Font.GothamBold
 Instance.new("UICorner", HBPlus).CornerRadius = UDim.new(0, 6)
 
+-- [Fix] 直接更新已缓存 part.Size，不再 cleanup（消除 1s 闪烁）
 local function setHitboxSize(newSize)
     newSize = math.clamp(math.floor(newSize), 1, 30)
     Config.HitboxSize = Vector3.new(newSize, newSize, newSize)
     HitboxSizeLabel.Text = "碰撞箱大小: " .. newSize
-    if Config.Hitbox then cleanupAllHitboxes() end
+    if Config.Hitbox then
+        for part in pairs(hitboxCache) do
+            if part.Parent then
+                pcall(function() part.Size = Config.HitboxSize end)
+            end
+        end
+    end
 end
 registerButton(HBMinus, function() setHitboxSize(Config.HitboxSize.X - 1) end)
 registerButton(HBPlus,  function() setHitboxSize(Config.HitboxSize.X + 1) end)
