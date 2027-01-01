@@ -1,7 +1,6 @@
--- [合并版] AimAssist + 性能优化器
--- 死亡清理/自定义死亡判定/顶部拖动/缩小开关/白名单/自身HP/ESP血条/透视折叠
+-- [合并版] AimAssist（无性能优化）
+-- 死亡清理/自定义死亡判定/顶部拖动/缩小开关/白名单/自身HP/ESP血条
 -- /部位切换/交互加速/夜视/距离控制/碰撞箱/预判/重力补偿
--- + 全量性能优化（全局阴影/后处理/地形/VFX/光源/远处阴影/Billboard/贴花/SurfaceAppearance/角色细节）
 if getgenv().UnloadAim then getgenv().UnloadAim() end
 
 local Players           = game:GetService("Players")
@@ -37,51 +36,6 @@ local Config = {
     HitboxSize = Vector3.new(6, 6, 6),
 }
 
--- ================= 性能优化 Config =================
-local PERF = {
-    SCAN_CHUNK       = 220,
-    UPDATE_INTERVAL  = 0.8,
-    QUEUE_BATCH      = 150,
-
-    CULL_VFX_DIST    = 65,
-    CULL_LIGHT_DIST  = 60,
-    CULL_SHADOW_DIST = 85,
-    CULL_ANIM_DIST   = 95,
-    CULL_CHAR_DETAIL_DIST = 85,
-    CULL_BILLBOARD_DIST = 75,
-    CULL_TEX_DIST    = 125,
-}
-local PerfState = {
-    MASTER        = true,
-    GLOBAL_SHADOW = true,
-    POST_FX       = true,
-    TERRAIN       = true,
-    VFX           = true,
-    LIGHT         = true,
-    SHADOW        = true,
-    BILLBOARD     = true,
-    DECAL         = true,
-    SURFACE       = true,
-    CHAR_DETAIL   = true,
-}
-local PERF_TOGGLE_ORDER = {
-    "GLOBAL_SHADOW","POST_FX","TERRAIN","VFX","LIGHT",
-    "SHADOW","BILLBOARD","DECAL","SURFACE","CHAR_DETAIL",
-}
-local PERF_LABELS = {
-    MASTER        = "总开关",
-    GLOBAL_SHADOW = "全局阴影",
-    POST_FX       = "后处理特效",
-    TERRAIN       = "地形装饰",
-    VFX           = "粒子特效",
-    LIGHT         = "局部光源",
-    SHADOW        = "远处阴影",
-    BILLBOARD     = "名称/血条",
-    DECAL         = "贴花纹理",
-    SURFACE       = "PBR 材质",
-    CHAR_DETAIL   = "角色细节",
-}
-
 -- ================= 连接 / 状态 =================
 local Connections = {}
 local isUnloaded, activeHighlights, ButtonRegistry, NPCCache, unloadStarted
@@ -90,35 +44,18 @@ local function addConnection(c) table.insert(Connections, c) end
 local function safeSet(inst, prop, value) pcall(function() inst[prop] = value end) end
 local function weak() return setmetatable({}, {__mode = "k"}) end
 
--- 优化器快照表（弱键，避免长对局膨胀）
-local origVFX          = weak()
-local origLight        = weak()
-local origShadow       = weak()
-local origBillboard    = weak()
-local origAnimate      = weak()
-local origDecalTex     = weak()
-local origDecalT       = weak()
-local origSurfaceParent= weak()
-local origAccParent    = weak()
-
+-- Lighting 快照（仅 NightVision 用）
 local origLighting = {
     GlobalShadows = nil,
-    ShadowSoftness = nil,
-    EnvironmentDiffuseScale = nil,
-    EnvironmentSpecularScale = nil,
     FogEnd = nil,
     Brightness = nil,
     Ambient = nil,
     OutdoorAmbient = nil,
-    ClockTime = nil,
-    PostFx = weak(),
-    Terrain = nil,
-    TerrainWater = {},
 }
 local lightingSnapshotted = false
-local nvCC = nil  -- NightVision ColorCorrectionEffect，统一排除
+local nvCC = nil
 
--- ================= 队伍 Adapter（原样） =================
+-- ================= 队伍 Adapter =================
 local function asPlayer(inst)
     if not inst or typeof(inst) ~= "Instance" then return nil end
     if inst:IsA("Player") then return inst end
@@ -254,7 +191,6 @@ local function isWhitelisted(inst)
     return ent ~= nil and Whitelist[ent] == true
 end
 
--- cleanupESPHealth 提前定义
 local function cleanupESPHealth()
     for _, d in ipairs(Workspace:GetDescendants()) do
         if d:IsA("BillboardGui") and d.Name == "BrutalESPHealth" then d:Destroy() end
@@ -281,7 +217,6 @@ local function setInteractPrompt(prompt, enable)
     end
 end
 
--- 分帧扫描 + token：旧扫描在开关翻转后立刻让路，避免覆盖新状态；每 200 实例让出一次主线程
 local sweepToken = 0
 local function sweepInteract(enable)
     sweepToken += 1
@@ -328,7 +263,6 @@ local function applyHitbox(part)
     part.Transparency = 0.6
     part.CanCollide = false
 end
--- [Fix] cleanupHitbox 加 part.Parent 检查 + pcall，避免已销毁 part 抛错
 local function cleanupHitbox(part)
     local d = hitboxCache[part]
     if not d then return end
@@ -341,7 +275,6 @@ local function cleanupHitbox(part)
     end
     hitboxCache[part] = nil
 end
--- [Fix] 先收集再遍历，避免遍历中删键
 local function cleanupAllHitboxes()
     local parts = {}
     for part in pairs(hitboxCache) do table.insert(parts, part) end
@@ -359,74 +292,33 @@ addConnection(LP.CharacterAdded:Connect(function(char)
     end))
 end))
 
--- ================= Light 快照 & 夜视 (统一入口) =================
+-- ================= NightVision（仅保留 Lighting 快照/恢复） =================
 local function snapshotLighting()
     if lightingSnapshotted then return end
     lightingSnapshotted = true
-    origLighting.GlobalShadows            = Lighting.GlobalShadows
-    origLighting.ShadowSoftness           = Lighting.ShadowSoftness
-    origLighting.EnvironmentDiffuseScale  = Lighting.EnvironmentDiffuseScale
-    origLighting.EnvironmentSpecularScale = Lighting.EnvironmentSpecularScale
-    origLighting.FogEnd                   = Lighting.FogEnd
-    origLighting.Brightness               = Lighting.Brightness
-    origLighting.Ambient                  = Lighting.Ambient
-    origLighting.OutdoorAmbient           = Lighting.OutdoorAmbient
-    origLighting.ClockTime                = Lighting.ClockTime
-    for _, inst in ipairs(Lighting:GetChildren()) do
-        if inst:IsA("PostEffect") and inst ~= nvCC and origLighting.PostFx[inst] == nil then
-            origLighting.PostFx[inst] = inst.Enabled
-        end
-    end
-    local terrain = Workspace:FindFirstChildOfClass("Terrain")
-    if terrain and origLighting.Terrain == nil then
-        origLighting.Terrain = terrain
-        origLighting.TerrainWater = {
-            Decoration       = terrain.Decoration,
-            WaterWaveSize    = terrain.WaterWaveSize,
-            WaterWaveSpeed   = terrain.WaterWaveSpeed,
-            WaterReflectance = terrain.WaterReflectance,
-        }
-    end
+    origLighting.GlobalShadows  = Lighting.GlobalShadows
+    origLighting.FogEnd         = Lighting.FogEnd
+    origLighting.Brightness     = Lighting.Brightness
+    origLighting.Ambient        = Lighting.Ambient
+    origLighting.OutdoorAmbient = Lighting.OutdoorAmbient
 end
 
--- 统一派生 Lighting：NightVision 与优化器 GlobalShadow 都改 GlobalShadows/FogEnd，走此函数
 local function refreshGlobalLighting()
     snapshotLighting()
-    local wantNoShadows = (PerfState.MASTER and PerfState.GLOBAL_SHADOW) or Config.NightVision
-    safeSet(Lighting, "GlobalShadows", (not wantNoShadows) and origLighting.GlobalShadows or false)
-
-    -- FogEnd：夜视抬高到极大，优化器压低到 140；两者都开时取「优化器」优先级
-    local baseFog = origLighting.FogEnd
-    if baseFog == nil then baseFog = 1000 end
-    local fogEnd = baseFog
     if Config.NightVision then
-        fogEnd = math.max(fogEnd, 1e6)
-    end
-    if PerfState.MASTER and PerfState.GLOBAL_SHADOW then
-        fogEnd = math.min(fogEnd, 140)
-    end
-    safeSet(Lighting, "FogEnd", fogEnd)
-
-    -- 夜视独有：Brightness / Ambient / OutdoorAmbient
-    if Config.NightVision then
+        safeSet(Lighting, "GlobalShadows", false)
+        local baseFog = origLighting.FogEnd
+        if baseFog == nil then baseFog = 1000 end
+        safeSet(Lighting, "FogEnd", math.max(baseFog, 1e6))
         safeSet(Lighting, "Brightness",     2)
         safeSet(Lighting, "Ambient",        Color3.fromRGB(140, 140, 140))
         safeSet(Lighting, "OutdoorAmbient", Color3.fromRGB(140, 140, 140))
     else
+        safeSet(Lighting, "GlobalShadows",  origLighting.GlobalShadows)
+        safeSet(Lighting, "FogEnd",         origLighting.FogEnd)
         safeSet(Lighting, "Brightness",     origLighting.Brightness)
         safeSet(Lighting, "Ambient",        origLighting.Ambient)
         safeSet(Lighting, "OutdoorAmbient", origLighting.OutdoorAmbient)
-    end
-
-    -- 优化器其它 Lighting 改动
-    if PerfState.MASTER and PerfState.GLOBAL_SHADOW then
-        safeSet(Lighting, "ShadowSoftness", 0)
-        safeSet(Lighting, "EnvironmentDiffuseScale", 0)
-        safeSet(Lighting, "EnvironmentSpecularScale", 0)
-    else
-        safeSet(Lighting, "ShadowSoftness", origLighting.ShadowSoftness)
-        safeSet(Lighting, "EnvironmentDiffuseScale", origLighting.EnvironmentDiffuseScale)
-        safeSet(Lighting, "EnvironmentSpecularScale", origLighting.EnvironmentSpecularScale)
     end
 end
 
@@ -445,341 +337,6 @@ local function setNightVision(enable)
         nvCC.Enabled = true
     else
         if nvCC and nvCC.Parent then nvCC.Enabled = false end
-    end
-end
-
--- ================= PostFX / Terrain (排除 nvCC) =================
-local function applyPostFx(enabled)
-    snapshotLighting()
-    for fx, orig in pairs(origLighting.PostFx) do
-        if fx.Parent and fx ~= nvCC then
-            safeSet(fx, "Enabled", enabled and false or orig)
-        end
-    end
-    if enabled then
-        for _, inst in ipairs(Lighting:GetChildren()) do
-            if inst:IsA("PostEffect") and inst ~= nvCC then
-                if origLighting.PostFx[inst] == nil then
-                    origLighting.PostFx[inst] = inst.Enabled
-                end
-                safeSet(inst, "Enabled", false)
-            end
-        end
-    end
-end
-
-local function applyTerrain(enabled)
-    snapshotLighting()
-    local terrain = origLighting.Terrain or Workspace:FindFirstChildOfClass("Terrain")
-    if not terrain then return end
-    if enabled then
-        safeSet(terrain, "Decoration",       false)
-        safeSet(terrain, "WaterWaveSize",    0)
-        safeSet(terrain, "WaterWaveSpeed",   0)
-        safeSet(terrain, "WaterReflectance", 0)
-    else
-        for k, v in pairs(origLighting.TerrainWater) do
-            safeSet(terrain, k, v)
-        end
-    end
-end
-
--- ================= 优化器分类 =================
-local VFX_TYPES        = { ParticleEmitter=true, Smoke=true, Fire=true, Sparkles=true, Trail=true, Beam=true }
-local LIGHT_TYPES      = { PointLight=true, SpotLight=true, SurfaceLight=true }
-local CHAR_DETAIL_TYPES= { Accessory=true, Shirt=true, Pants=true }
-
-local vfxList, lightList, shadowList, billboardList
-local charList, decalList, surfaceList, accList
-vfxList, lightList, shadowList, billboardList = {}, {}, {}, {}
-charList, decalList, surfaceList, accList      = {}, {}, {}, {}
-
-local pendingQueue = {}
-local running = true
-
-local function classify(inst)
-    local c = inst.ClassName
-    if VFX_TYPES[c] then
-        if origVFX[inst] == nil then
-            origVFX[inst] = inst.Enabled
-            table.insert(vfxList, inst)
-        end
-    elseif LIGHT_TYPES[c] then
-        if origLight[inst] == nil then
-            origLight[inst] = inst.Enabled
-            table.insert(lightList, inst)
-        end
-    elseif c == "BillboardGui" then
-        if origBillboard[inst] == nil then
-            origBillboard[inst] = inst.Enabled
-            table.insert(billboardList, inst)
-        end
-    elseif c == "Decal" or c == "Texture" then
-        if origDecalTex[inst] == nil then
-            origDecalTex[inst] = inst.Texture
-            origDecalT[inst]   = inst.Transparency
-            table.insert(decalList, inst)
-        end
-    elseif c == "SurfaceAppearance" then
-        if origSurfaceParent[inst] == nil and inst.Parent ~= nil then
-            origSurfaceParent[inst] = inst.Parent
-            table.insert(surfaceList, inst)
-        end
-    elseif c == "BasePart" then
-        if inst.CastShadow and origShadow[inst] == nil then
-            origShadow[inst] = true
-            table.insert(shadowList, inst)
-        end
-    elseif c == "LocalScript" and inst.Name == "Animate" then
-        local hum = inst.Parent
-        if hum and hum:IsA("Humanoid") then
-            local model = hum.Parent
-            if model and model:IsA("Model") and model ~= LP.Character then
-                if origAnimate[inst] == nil then
-                    origAnimate[inst] = inst.Disabled
-                    table.insert(charList, model)
-                end
-            end
-        end
-    elseif CHAR_DETAIL_TYPES[c] then
-        if origAccParent[inst] == nil and inst.Parent ~= nil then
-            -- [Fix #1] 本地玩家的 Accessory/Shirt/Pants 不记录，否则 reapply 会把 Parent 置 nil 扒掉自己衣服
-            local lpChar = LP.Character
-            if not (lpChar and inst:IsDescendantOf(lpChar)) then
-                origAccParent[inst] = inst.Parent
-                table.insert(accList, inst)
-            end
-        end
-    end
-end
-
-local function chunkedScan(root)
-    local stack = { root }
-    local count = 0
-    while #stack > 0 and running do
-        local node = table.remove(stack)
-        local ok, children = pcall(function() return node:GetChildren() end)
-        if ok then
-            for _, child in ipairs(children) do
-                table.insert(stack, child)
-                classify(child)
-                count += 1
-                if count >= PERF.SCAN_CHUNK then
-                    count = 0
-                    task.wait()
-                end
-            end
-        end
-    end
-end
-
-local function updateCulling()
-    if not running then return end
-    if not Camera or not Camera.Parent then
-        Camera = Workspace.CurrentCamera
-        if not Camera then return end
-    end
-    local camPos = Camera.CFrame.Position
-
-    if PerfState.MASTER and PerfState.VFX then
-        for _, inst in ipairs(vfxList) do
-            if inst.Parent then
-                local ok, pos = pcall(function()
-                    if inst:IsA("Beam") or inst:IsA("Trail") then
-                        return inst.Attachment0 and inst.Attachment0.WorldPosition or inst.Parent.Position
-                    end
-                    return inst.Parent.Position
-                end)
-                if ok and pos then
-                    local d = (pos - camPos).Magnitude
-                    safeSet(inst, "Enabled", d <= PERF.CULL_VFX_DIST and (origVFX[inst] ~= false))
-                end
-            end
-        end
-    end
-
-    if PerfState.MASTER and PerfState.LIGHT then
-        -- [Fix #2] PointLight/SpotLight/SurfaceLight 常挂 Attachment/Model，inst.Parent 无 .Position
-        -- 原代码直接 inst.Parent.Position 抛错，会让整轮 updateCulling 在 LIGHT 阶段中断，
-        -- 导致后续 SHADOW/BILLBOARD/DECAL/CHAR_DETAIL 全部失效。按 Parent 类型取位，取不到就跳过。
-        for _, inst in ipairs(lightList) do
-            if inst.Parent then
-                local p = inst.Parent
-                local pos
-                if p:IsA("BasePart") or p:IsA("Attachment") then
-                    pos = p.Position
-                elseif p:IsA("Model") then
-                    local prim = p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart")
-                    pos = prim and prim.Position
-                end
-                if pos then
-                    local d = (pos - camPos).Magnitude
-                    safeSet(inst, "Enabled", d <= PERF.CULL_LIGHT_DIST and (origLight[inst] ~= false))
-                end
-            end
-        end
-    end
-
-    if PerfState.MASTER and PerfState.SHADOW then
-        for _, part in ipairs(shadowList) do
-            if part.Parent then
-                local d = (part.Position - camPos).Magnitude
-                safeSet(part, "CastShadow", d <= PERF.CULL_SHADOW_DIST and (origShadow[part] ~= false))
-            end
-        end
-    end
-
-    if PerfState.MASTER and PerfState.BILLBOARD then
-        for _, gui in ipairs(billboardList) do
-            if gui.Parent then
-                local adornee = gui.Adornee or gui.Parent
-                if adornee and adornee:IsA("BasePart") then
-                    local d = (adornee.Position - camPos).Magnitude
-                    safeSet(gui, "Enabled", d <= PERF.CULL_BILLBOARD_DIST and (origBillboard[gui] ~= false))
-                end
-            end
-        end
-    end
-
-    if PerfState.MASTER and PerfState.DECAL then
-        for _, decal in ipairs(decalList) do
-            local parent = decal.Parent
-            if parent and parent:IsA("BasePart") then
-                local d = (parent.Position - camPos).Magnitude
-                if d > PERF.CULL_TEX_DIST then
-                    if decal.Texture ~= "" then
-                        safeSet(decal, "Texture", "")
-                        safeSet(decal, "Transparency", 1)
-                    end
-                else
-                    if origDecalTex[decal] and decal.Texture ~= origDecalTex[decal] then
-                        safeSet(decal, "Texture", origDecalTex[decal])
-                    end
-                    safeSet(decal, "Transparency", origDecalT[decal] or 0)
-                end
-            end
-        end
-    end
-
-    if PerfState.MASTER and PerfState.CHAR_DETAIL then
-        local seen = {}
-        for _, model in ipairs(charList) do
-            if model.Parent and not seen[model] then
-                seen[model] = true
-                local root = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
-                if root and root:IsA("BasePart") then
-                    local d = (root.Position - camPos).Magnitude
-                    local hum = model:FindFirstChildOfClass("Humanoid")
-                    if hum then
-                        local anim = hum:FindFirstChild("Animate")
-                        if anim and anim:IsA("LocalScript") then
-                            safeSet(anim, "Disabled", d > PERF.CULL_ANIM_DIST)
-                        end
-                    end
-                end
-            end
-        end
-    end
-end
-
-local function processQueue()
-    if #pendingQueue == 0 then return end
-    local n = math.min(#pendingQueue, PERF.QUEUE_BATCH)
-    for _ = 1, n do
-        -- O(1) 末尾弹出，顺序无影响
-        local inst = table.remove(pendingQueue)
-        if inst and inst.Parent then pcall(classify, inst) end
-    end
-end
-
--- 分类撤销 / 重应用
-local function restoreCategory(key)
-    if key == "VFX" then
-        for inst, en in pairs(origVFX) do if inst.Parent then safeSet(inst, "Enabled", en) end end
-    elseif key == "LIGHT" then
-        for inst, en in pairs(origLight) do if inst.Parent then safeSet(inst, "Enabled", en) end end
-    elseif key == "SHADOW" then
-        for part, cs in pairs(origShadow) do if part.Parent then safeSet(part, "CastShadow", cs) end end
-    elseif key == "BILLBOARD" then
-        for gui, en in pairs(origBillboard) do if gui.Parent then safeSet(gui, "Enabled", en) end end
-    elseif key == "DECAL" then
-        for decal, tex in pairs(origDecalTex) do
-            if decal.Parent then
-                safeSet(decal, "Texture", tex)
-                safeSet(decal, "Transparency", origDecalT[decal] or 0)
-            end
-        end
-    elseif key == "SURFACE" then
-        for sa, parent in pairs(origSurfaceParent) do
-            if sa and parent then pcall(function() sa.Parent = parent end) end
-        end
-    elseif key == "CHAR_DETAIL" then
-        for anim, disabled in pairs(origAnimate) do
-            if anim.Parent then safeSet(anim, "Disabled", disabled) end
-        end
-        for acc, parent in pairs(origAccParent) do
-            if acc and parent then pcall(function() acc.Parent = parent end) end
-        end
-    end
-end
-
-local function reapplyCategory(key)
-    if key == "VFX" then
-        for inst in pairs(origVFX) do if inst.Parent then safeSet(inst, "Enabled", false) end end
-    elseif key == "LIGHT" then
-        for inst in pairs(origLight) do if inst.Parent then safeSet(inst, "Enabled", false) end end
-    elseif key == "SHADOW" then
-        for part in pairs(origShadow) do if part.Parent then safeSet(part, "CastShadow", false) end end
-    elseif key == "BILLBOARD" then
-        for gui in pairs(origBillboard) do if gui.Parent then safeSet(gui, "Enabled", false) end end
-    elseif key == "DECAL" then
-        for decal in pairs(origDecalTex) do
-            if decal.Parent then
-                safeSet(decal, "Texture", "")
-                safeSet(decal, "Transparency", 1)
-            end
-        end
-    elseif key == "SURFACE" then
-        for sa, parent in pairs(origSurfaceParent) do
-            if sa and parent then pcall(function() sa.Parent = nil end) end
-        end
-    elseif key == "CHAR_DETAIL" then
-        for anim in pairs(origAnimate) do if anim.Parent then safeSet(anim, "Disabled", true) end end
-        for acc, parent in pairs(origAccParent) do
-            if acc and parent then pcall(function() acc.Parent = nil end) end
-        end
-    end
-end
-
-local function setPerf(key, value)
-    PerfState[key] = value
-    if key == "MASTER" then
-        if value then
-            refreshGlobalLighting()
-            applyPostFx(PerfState.POST_FX)
-            applyTerrain(PerfState.TERRAIN)
-            for _, k in ipairs({"VFX","LIGHT","SHADOW","BILLBOARD","DECAL","SURFACE","CHAR_DETAIL"}) do
-                if PerfState[k] then reapplyCategory(k) else restoreCategory(k) end
-            end
-        else
-            refreshGlobalLighting()
-            applyPostFx(false)
-            applyTerrain(false)
-            for _, k in ipairs({"VFX","LIGHT","SHADOW","BILLBOARD","DECAL","SURFACE","CHAR_DETAIL"}) do
-                restoreCategory(k)
-            end
-        end
-        return
-    end
-    if key == "GLOBAL_SHADOW" then
-        refreshGlobalLighting()
-    elseif key == "POST_FX" then
-        applyPostFx(PerfState.MASTER and value)
-    elseif key == "TERRAIN" then
-        applyTerrain(PerfState.MASTER and value)
-    else
-        if not PerfState.MASTER then return end
-        if value then reapplyCategory(key) else restoreCategory(key) end
     end
 end
 
@@ -1254,7 +811,6 @@ HBPlus.TextSize = 20
 HBPlus.Font = Enum.Font.GothamBold
 Instance.new("UICorner", HBPlus).CornerRadius = UDim.new(0, 6)
 
--- [Fix] 直接更新已缓存 part.Size，不再 cleanup（消除 1s 闪烁）
 local function setHitboxSize(newSize)
     newSize = math.clamp(math.floor(newSize), 1, 30)
     Config.HitboxSize = Vector3.new(newSize, newSize, newSize)
@@ -1317,7 +873,6 @@ local function getEntityRootPos(model)
     return root and root.Position
 end
 local function isWithinESPRange(model)
-    -- [Fix #6] 死亡/切图瞬间 Camera 失效会让 Camera.CFrame.Position 抛错，中断当次 ESP 循环
     if not Camera or not Camera.Parent then
         Camera = Workspace.CurrentCamera
         if not Camera then return false end
@@ -1620,51 +1175,6 @@ task.spawn(function()
     end
 end)
 
--- ================= 性能优化折叠组 =================
-local PerfGroupHeader = Instance.new("TextButton")
-PerfGroupHeader.Size = UDim2.new(1, 0, 0, 28)
-PerfGroupHeader.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
-PerfGroupHeader.Text = "▼  性能优化"
-PerfGroupHeader.TextColor3 = Color3.fromRGB(230, 230, 230)
-PerfGroupHeader.TextSize = 13
-PerfGroupHeader.Font = Enum.Font.GothamBold
-PerfGroupHeader.TextXAlignment = Enum.TextXAlignment.Left
-PerfGroupHeader.AutoButtonColor = false
-PerfGroupHeader.LayoutOrder = getNewOrder()
-PerfGroupHeader.Parent = MainScroll
-Instance.new("UICorner", PerfGroupHeader).CornerRadius = UDim.new(0, 6)
-
-local PerfGroupBody = Instance.new("Frame")
-PerfGroupBody.Size = UDim2.new(1, 0, 0, 0)
-PerfGroupBody.AutomaticSize = Enum.AutomaticSize.Y
-PerfGroupBody.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-PerfGroupBody.BorderSizePixel = 0
-PerfGroupBody.LayoutOrder = getNewOrder()
-PerfGroupBody.Parent = MainScroll
-Instance.new("UICorner", PerfGroupBody).CornerRadius = UDim.new(0, 6)
-local PerfGroupBodyLayout = Instance.new("UIListLayout", PerfGroupBody)
-PerfGroupBodyLayout.Padding = UDim.new(0, 6)
-PerfGroupBodyLayout.SortOrder = Enum.SortOrder.LayoutOrder
-local PerfGroupBodyPadding = Instance.new("UIPadding", PerfGroupBody)
-PerfGroupBodyPadding.PaddingTop = UDim.new(0, 8)
-PerfGroupBodyPadding.PaddingBottom = UDim.new(0, 8)
-PerfGroupBodyPadding.PaddingLeft = UDim.new(0, 8)
-PerfGroupBodyPadding.PaddingRight = UDim.new(0, 8)
-
-local perfGroupExpanded = false
-PerfGroupBody.Visible = false
-PerfGroupHeader.Text = "▶  性能优化"
-registerButton(PerfGroupHeader, function()
-    perfGroupExpanded = not perfGroupExpanded
-    PerfGroupBody.Visible = perfGroupExpanded
-    PerfGroupHeader.Text = perfGroupExpanded and "▼  性能优化" or "▶  性能优化"
-end)
-
-createToggle(PERF_LABELS.MASTER, PerfState.MASTER, function(v) setPerf("MASTER", v) end, PerfGroupBody)
-for _, key in ipairs(PERF_TOGGLE_ORDER) do
-    createToggle(PERF_LABELS[key], PerfState[key], function(v) setPerf(key, v) end, PerfGroupBody)
-end
-
 -- ================= ESP 清理 =================
 local function removeESP(model)
     if not model then return end
@@ -1690,11 +1200,9 @@ UnloadBtn.LayoutOrder = getNewOrder()
 Instance.new("UICorner", UnloadBtn).CornerRadius = UDim.new(0, 6)
 
 local function UnloadAim()
-    -- [Fix #4] 幂等守卫：连点卸载或外部重复调用 getgenv().UnloadAim() 会二次操作已销毁 ScreenGui
     if unloadStarted then return end
     unloadStarted = true
     isUnloaded = true
-    running = false
     Config.Enabled = false
     Config.ESP = false
     Config.Hitbox = false
@@ -1704,8 +1212,6 @@ local function UnloadAim()
     cleanupESPHealth()
     cleanupAllHitboxes()
     sweepInteract(false)
-    -- 恢复性能优化
-    pcall(function() setPerf("MASTER", false) end)
     setNightVision(false)
     if nvCC and nvCC.Parent then nvCC:Destroy() end
     nvCC = nil
@@ -1963,39 +1469,6 @@ RunService:BindToRenderStep("AimAssistAim", Enum.RenderPriority.Camera.Value + 2
         local cur = hrp.Position
         hrp.CFrame = CFrame.lookAt(cur, Vector3.new(aimPos.X, cur.Y, aimPos.Z))
     end
-end)
-
--- ================= 优化器初始化 + 扫描（后台跑，不阻塞 UI） =================
-task.spawn(function()
-    -- 后台 chunkedScan
-    chunkedScan(Workspace)
-    chunkedScan(Lighting)
-
-    -- DescendantAdded 监听
-    addConnection(Workspace.DescendantAdded:Connect(function(inst)
-        if #pendingQueue < 4000 then table.insert(pendingQueue, inst) end
-    end))
-
-    -- 初始状态应用
-    snapshotLighting()
-    refreshGlobalLighting()
-    applyPostFx(PerfState.MASTER and PerfState.POST_FX)
-    applyTerrain(PerfState.MASTER and PerfState.TERRAIN)
-
-    -- 初始剔除
-    task.defer(updateCulling)
-
-    -- Heartbeat：队列处理 + 定时剔除
-    local acc = 0
-    addConnection(RunService.Heartbeat:Connect(function(dt)
-        if isUnloaded then return end
-        acc += dt
-        processQueue()
-        if acc >= PERF.UPDATE_INTERVAL then
-            acc = 0
-            task.spawn(updateCulling)
-        end
-    end))
 end)
 
 -- ================= 队伍状态检测 =================
